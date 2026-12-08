@@ -67,5 +67,20 @@ class HTTPTest(unittest.TestCase):
         self.assertTrue(self.request('/api/complete',{'id':ticket['id'],'state':'success'})['updated'])
         self.assertEqual(self.request('/api/stats')['record_count'],1)
 
+    def test_baidu_key_test_endpoint_uses_form_or_saved_and_hides_secret(self):
+        missing=self.request('/api/config/test-baidu',{'baidu_appid':'','baidu_key':''})
+        self.assertFalse(missing['ok'])
+        self.translator._http=lambda *args:{'trans_result':[{'src':'Hello','dst':'你好'}]}
+        direct=self.request('/api/config/test-baidu',{'baidu_appid':'12345678','baidu_key':'SECRET_KEY'})
+        self.assertTrue(direct['ok'])
+        self.assertIn('你好',direct['message'])
+        self.assertNotIn('SECRET_KEY',json.dumps(direct))
+        self.request('/api/config',{'baidu_appid':'12345678','baidu_key':'SECRET_KEY'})
+        self.translator._http=lambda *args:{'error_code':'54001','error_msg':'Invalid Sign SECRET_KEY'}
+        saved=self.request('/api/config/test-baidu',{'baidu_appid':'','baidu_key':''})
+        self.assertFalse(saved['ok'])
+        self.assertEqual(saved['code'],'baidu_54001')
+        self.assertNotIn('SECRET_KEY',json.dumps(saved))
+
 
 if __name__=='__main__':unittest.main()

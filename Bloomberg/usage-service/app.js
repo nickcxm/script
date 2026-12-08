@@ -312,6 +312,24 @@ $("settings").addEventListener("submit", async (event) => {
   }
 });
 $("check-apple").addEventListener("click", loadConfig);
+$("test-baidu").addEventListener("click", async () => {
+  $("settings-status").textContent = "正在测试百度密钥…";
+  try {
+    const response = await fetch("/api/config/test-baidu", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        baidu_appid: $("baidu-appid").value.trim(),
+        baidu_key: $("baidu-key").value.trim(),
+      }),
+    });
+    if (!response.ok) throw new Error("HTTP " + response.status);
+    const data = await response.json();
+    $("settings-status").textContent = data.message || (data.ok ? "百度测试成功。" : "百度测试失败。");
+  } catch (error) {
+    $("settings-status").textContent = "测试请求失败：" + error.message;
+  }
+});
 $("article-prev").addEventListener("click", () => {
   articleOffset = Math.max(0, articleOffset - 30);
   load();

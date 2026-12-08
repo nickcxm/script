@@ -670,6 +670,44 @@ class Translator:
                 return align('\n'.join(x['dst'] for x in rows), expected)
             return self._record('baidu', key, len(query), config, operation)
 
+    def test_baidu(self, data=None):
+        data = data or {}
+        if set(data) - {'baidu_appid', 'baidu_key'}:
+            raise ValueError('Unexpected fields')
+        saved = self.config.snapshot()
+        raw_appid = data.get('baidu_appid', '')
+        raw_key = data.get('baidu_key', '')
+        if not isinstance(raw_appid, str) or not isinstance(raw_key, str):
+            raise ValueError('Invalid credentials')
+        appid = raw_appid.strip() or saved['baidu_appid']
+        key = raw_key.strip() or saved['baidu_key']
+        if not appid or not key:
+            return {'ok': False, 'code': 'missing_credentials', 'message': '请先填写百度 APP ID 和密钥。'}
+        if not re.fullmatch(r'\d{5,30}', appid) or len(key) > 512 or re.search(r'[\r\n]', key):
+            return {'ok': False, 'code': 'invalid_credentials', 'message': '百度 APP ID 或密钥格式无效。'}
+        query = 'Hello'
+        salt = uuid.uuid4().hex
+        sign = hashlib.md5((appid + query + salt + key).encode()).hexdigest()
+        try:
+            raw = self._http('fanyi-api.baidu.com', '/api/trans/vip/translate', time.monotonic() + 8,
+                             urlencode({'q': query, 'from': 'en', 'to': 'zh', 'appid': appid, 'salt': salt, 'sign': sign}).encode())
+            if raw.get('error_code') and str(raw['error_code']) != '52000':
+                code = str(raw['error_code'])
+                if not re.fullmatch(r'\d{1,8}', code):
+                    code = 'unknown'
+                message = str(raw.get('error_msg', ''))
+                for secret in (key, appid):
+                    if secret:
+                        message = message.replace(secret, '[已隐藏]')
+                message = re.sub(r'[\x00-\x1f\x7f]', ' ', message)[:160]
+                return {'ok': False, 'code': 'baidu_' + code, 'message': '百度返回错误 [error_code=%s; error_msg=%s]' % (code, message)}
+            rows = raw.get('trans_result')
+            if not isinstance(rows, list) or not rows or not isinstance(rows[0].get('dst'), str) or not rows[0]['dst'].strip():
+                return {'ok': False, 'code': 'response', 'message': '百度翻译结果无法解析。'}
+            return {'ok': True, 'message': '百度测试成功：Hello → %s' % rows[0]['dst'].strip()}
+        except TranslationFailure as error:
+            return {'ok': False, 'code': error.code, 'message': error.message}
+
     def _run_engine(self, name, segments, key, config, deadline, warn_unconfigured_baidu=False):
         if not segments or time.monotonic() >= deadline:
             return [], set(), []

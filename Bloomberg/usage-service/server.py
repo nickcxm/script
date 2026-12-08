@@ -208,6 +208,8 @@ class Handler(BaseHTTPRequestHandler):
                 result = self.server.translator.translate(data)
             elif self.path == '/api/config':
                 result = self.server.translator.config.update(data)
+            elif self.path == '/api/config/test-baidu':
+                result = self.server.translator.test_baidu(data)
             elif self.path == '/api/reserve':
                 result = self.server.ledger.reserve(data)
             elif self.path == '/api/complete':
