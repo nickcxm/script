@@ -136,6 +136,21 @@ class HTTPTest(unittest.TestCase):
             raw=resp.read().decode()
         self.assertIn('chat.completion.chunk',raw)
         self.assertIn('data: [DONE]',raw)
+        # Bob-style prompt with ~~~ fence inside user message must strip prompt wrapper.
+        seen_inputs=[]
+        def capture_http(host,path,deadline,body=None,headers=None):
+            if host=='fanyi-api.baidu.com':
+                from urllib.parse import parse_qs
+                seen_inputs.append(parse_qs(body.decode())['q'][0])
+                return {'trans_result':[{'src':'x','dst':'结果'}]}
+            from urllib.parse import parse_qs
+            seen_inputs.append(json.loads(parse_qs(body.decode())['SourceText'][0])['0'])
+            return {'Code':'200','TranslatedList':[{'index':'0','code':'200','translated':'结果'}]}
+        self.translator._http=capture_http
+        bob_msg='Translate the content between the ~~~ lines into Simplified Chinese.\n~~~\nHello Bob\n~~~'
+        res=self.request('/v1/chat/completions',{'model':'gpt-4o-mini','messages':[{'role':'user','content':bob_msg}]})
+        self.assertEqual(seen_inputs,['Hello Bob'])
+        self.assertEqual(res['choices'][0]['message']['content'],'结果')
 
 
 if __name__=='__main__':unittest.main()

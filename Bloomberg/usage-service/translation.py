@@ -302,7 +302,7 @@ class AppleWorker:
     def _extract_openai_input(messages):
         if not isinstance(messages, list) or not messages:
             raise ValueError('messages required')
-        system_parts, user_text = [], ''
+        hint_parts, user_text = [], ''
         for msg in messages:
             if not isinstance(msg, dict):
                 continue
@@ -315,15 +315,29 @@ class AppleWorker:
             if not isinstance(content, str):
                 continue
             if role == 'system':
-                system_parts.append(content)
+                hint_parts.append(content)
             elif role == 'user':
                 user_text = content
         user_text = user_text.strip()
         if not user_text:
             raise ValueError('user message text required')
+        # Bob / Easydict OpenAI prompts often wrap the actual text inside ~~~ or """ fences in the user message.
+        for fence in ('~~~', '"""'):
+            match = re.search(
+                r'(?:^|\n)' + re.escape(fence) + r'[^\n]*\n(.*?)\n' + re.escape(fence) + r'(?:\s*$|\n)',
+                user_text, re.DOTALL,
+            )
+            if match:
+                outer = (user_text[:match.start()] + '\n' + user_text[match.end():]).strip()
+                if outer:
+                    hint_parts.append(outer)
+                user_text = match.group(1).strip()
+                break
+        if not user_text:
+            raise ValueError('user message text required')
         if len(user_text) > 50_000:
             raise ValueError('text too long')
-        return '\n'.join(system_parts), user_text
+        return '\n'.join(hint_parts), user_text
 
     @staticmethod
     def _detect_target_language(system_prompt, text):
@@ -934,7 +948,7 @@ class Translator:
     def _extract_openai_input(messages):
         if not isinstance(messages, list) or not messages:
             raise ValueError('messages required')
-        system_parts, user_text = [], ''
+        hint_parts, user_text = [], ''
         for msg in messages:
             if not isinstance(msg, dict):
                 continue
@@ -947,15 +961,29 @@ class Translator:
             if not isinstance(content, str):
                 continue
             if role == 'system':
-                system_parts.append(content)
+                hint_parts.append(content)
             elif role == 'user':
                 user_text = content
         user_text = user_text.strip()
         if not user_text:
             raise ValueError('user message text required')
+        # Bob / Easydict OpenAI prompts often wrap the actual text inside ~~~ or """ fences in the user message.
+        for fence in ('~~~', '"""'):
+            match = re.search(
+                r'(?:^|\n)' + re.escape(fence) + r'[^\n]*\n(.*?)\n' + re.escape(fence) + r'(?:\s*$|\n)',
+                user_text, re.DOTALL,
+            )
+            if match:
+                outer = (user_text[:match.start()] + '\n' + user_text[match.end():]).strip()
+                if outer:
+                    hint_parts.append(outer)
+                user_text = match.group(1).strip()
+                break
+        if not user_text:
+            raise ValueError('user message text required')
         if len(user_text) > 50_000:
             raise ValueError('text too long')
-        return '\n'.join(system_parts), user_text
+        return '\n'.join(hint_parts), user_text
 
     @staticmethod
     def _detect_target_language(system_prompt, text):
@@ -1152,7 +1180,7 @@ class Translator:
     def _extract_openai_input(messages):
         if not isinstance(messages, list) or not messages:
             raise ValueError('messages required')
-        system_parts, user_text = [], ''
+        hint_parts, user_text = [], ''
         for msg in messages:
             if not isinstance(msg, dict):
                 continue
@@ -1165,15 +1193,29 @@ class Translator:
             if not isinstance(content, str):
                 continue
             if role == 'system':
-                system_parts.append(content)
+                hint_parts.append(content)
             elif role == 'user':
                 user_text = content
         user_text = user_text.strip()
         if not user_text:
             raise ValueError('user message text required')
+        # Bob / Easydict OpenAI prompts often wrap the actual text inside ~~~ or """ fences in the user message.
+        for fence in ('~~~', '"""'):
+            match = re.search(
+                r'(?:^|\n)' + re.escape(fence) + r'[^\n]*\n(.*?)\n' + re.escape(fence) + r'(?:\s*$|\n)',
+                user_text, re.DOTALL,
+            )
+            if match:
+                outer = (user_text[:match.start()] + '\n' + user_text[match.end():]).strip()
+                if outer:
+                    hint_parts.append(outer)
+                user_text = match.group(1).strip()
+                break
+        if not user_text:
+            raise ValueError('user message text required')
         if len(user_text) > 50_000:
             raise ValueError('text too long')
-        return '\n'.join(system_parts), user_text
+        return '\n'.join(hint_parts), user_text
 
     @staticmethod
     def _detect_target_language(system_prompt, text):
@@ -1371,7 +1413,7 @@ class Translator:
     def _extract_openai_input(messages):
         if not isinstance(messages, list) or not messages:
             raise ValueError('messages required')
-        system_parts, user_text = [], ''
+        hint_parts, user_text = [], ''
         for msg in messages:
             if not isinstance(msg, dict):
                 continue
@@ -1384,15 +1426,29 @@ class Translator:
             if not isinstance(content, str):
                 continue
             if role == 'system':
-                system_parts.append(content)
+                hint_parts.append(content)
             elif role == 'user':
                 user_text = content
         user_text = user_text.strip()
         if not user_text:
             raise ValueError('user message text required')
+        # Bob / Easydict OpenAI prompts often wrap the actual text inside ~~~ or """ fences in the user message.
+        for fence in ('~~~', '"""'):
+            match = re.search(
+                r'(?:^|\n)' + re.escape(fence) + r'[^\n]*\n(.*?)\n' + re.escape(fence) + r'(?:\s*$|\n)',
+                user_text, re.DOTALL,
+            )
+            if match:
+                outer = (user_text[:match.start()] + '\n' + user_text[match.end():]).strip()
+                if outer:
+                    hint_parts.append(outer)
+                user_text = match.group(1).strip()
+                break
+        if not user_text:
+            raise ValueError('user message text required')
         if len(user_text) > 50_000:
             raise ValueError('text too long')
-        return '\n'.join(system_parts), user_text
+        return '\n'.join(hint_parts), user_text
 
     @staticmethod
     def _detect_target_language(system_prompt, text):
