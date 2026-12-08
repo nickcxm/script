@@ -1078,12 +1078,9 @@ class Translator:
         pieces, warnings = [], []
         provider = config['provider']
         if provider == 'parallel':
-            has_volc = bool(config.get('volc_ak') and config.get('volc_sk'))
             has_baidu = bool(config['baidu_appid'] and config['baidu_key'])
             has_ali = bool(config.get('ali_ak') and config.get('ali_sk'))
             slot_engines = ['apple']
-            if has_volc:
-                slot_engines.append('volc')
             if has_ali:
                 slot_engines.append('ali_pro')
                 slot_engines.append('ali_general')
@@ -1094,7 +1091,7 @@ class Translator:
             with concurrent.futures.ThreadPoolExecutor(max_workers=len(slot_engines)) as pool:
                 futures = []
                 for eng, segs in zip(slot_engines, slices):
-                    if eng in ('volc', 'baidu', 'ali_pro', 'ali_general'):
+                    if eng in ('baidu', 'ali_pro', 'ali_general'):
                         futures.append((eng, segs, pool.submit(self._run_with_google_fallback, eng, segs, key, config, deadline)))
                     else:
                         futures.append((eng, segs, pool.submit(self._run_engine, eng, segs, key, config, deadline)))
@@ -1105,7 +1102,9 @@ class Translator:
                     healthy[eng] = (len(part_covered) == len(segs))
             covered = {i for piece in pieces for i in piece['ids']}
             remaining = [x for x in all_segments if x['id'] not in covered]
-            rescue_order = [eng for eng in ('apple', 'volc', 'ali_pro', 'ali_general', 'baidu') if healthy.get(eng, False)]
+            rescue_order = [eng for eng in ('apple', 'ali_pro', 'ali_general', 'baidu') if healthy.get(eng, False)]
+            if config.get('volc_ak') and config.get('volc_sk'):
+                rescue_order.append('volc')
             if time.monotonic() >= self.google_cooldown_until:
                 rescue_order.append('google')
             for eng in rescue_order:

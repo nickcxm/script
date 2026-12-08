@@ -289,17 +289,11 @@ class TranslationTest(unittest.TestCase):
         self.assertEqual(res2['providers'], ['google'])
         self.assertIn('150 万', ' '.join(res2['warnings']))
 
-    def test_parallel_uses_volc_when_configured(self):
+    def test_parallel_skips_volc_in_primary_slots(self):
         self.config.update({'provider': 'parallel', 'volc_ak': 'AKLTtest1234', 'volc_sk': 'VOLC_SECRET'})
-        def fake_http(host, path, deadline, body=None, headers=None):
-            if host == 'translate.volcengineapi.com':
-                texts = json.loads(body.decode())['TextList']
-                return {'TranslationList': [{'Translation': f'火山:{t}'} for t in texts]}
-            if host == 'translate.googleapis.com':
-                query = parse_qs(urlsplit(path).query)['q'][0]
-                return [[[f'【{number}】谷歌译文{number}。', 'original'] for number in re.findall('【(\\d+)】', query)]]
-            raise AssertionError(host)
-        self.engine._http = fake_http
+        def fail_http(*args, **kwargs):
+            raise AssertionError('Volc should not be called when Apple handles parallel slot')
+        self.engine._http = fail_http
         payload = {
             'article': {'id': 'PARALLELVOLC1', 'title': 'Title A',
                         'url': 'https://www.bloomberg.com/news/articles/2026-10-25/parallel-volc', 'updatedAt': '1'},
@@ -307,7 +301,7 @@ class TranslationTest(unittest.TestCase):
         }
         res = self.engine.translate(payload)
         self.assertTrue(res['complete'])
-        self.assertEqual(res['providers'], ['apple', 'volc'])
+        self.assertEqual(res['providers'], ['apple'])
 
     def test_google_429_enters_cooldown_and_skips_requests(self):
         self.config.update({'provider': 'google'})
