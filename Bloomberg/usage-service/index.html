@@ -36,8 +36,9 @@
           <form id="settings" class="settings-form">
             <label
               >优先服务<select id="provider">
-                <option value="parallel">三路并发（Apple + 百度 + Google，推荐）</option>
+                <option value="parallel">多路并发（本机 + 火山/百度 + Google，推荐）</option>
                 <option value="apple">Apple 本机翻译</option>
+                <option value="volc">火山翻译</option>
                 <option value="baidu">百度</option>
                 <option value="google">Google</option>
               </select></label
@@ -61,8 +62,27 @@
                 type="checkbox"
               />清除已保存的百度密钥</label
             >
+            <label
+              >火山 Access Key<input
+                id="volc-ak"
+                autocomplete="off"
+            /></label>
+            <label
+              >火山 Secret Key<input
+                id="volc-sk"
+                type="password"
+                autocomplete="new-password"
+                placeholder="留空保持现有密钥"
+            /></label>
+            <label class="checkbox"
+              ><input
+                id="clear-volc-sk"
+                type="checkbox"
+              />清除已保存的火山密钥</label
+            >
             <div class="controls">
               <button type="submit">保存设置</button
+              ><button id="test-volc" type="button">测试火山密钥</button
               ><button id="test-baidu" type="button">测试百度密钥</button
               ><button id="check-apple" type="button">检测语言包</button>
             </div>

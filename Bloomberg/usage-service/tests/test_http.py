@@ -82,5 +82,20 @@ class HTTPTest(unittest.TestCase):
         self.assertEqual(saved['code'],'baidu_54001')
         self.assertNotIn('SECRET_KEY',json.dumps(saved))
 
+    def test_volc_key_test_endpoint_uses_form_or_saved_and_hides_secret(self):
+        missing=self.request('/api/config/test-volc',{'volc_ak':'','volc_sk':''})
+        self.assertFalse(missing['ok'])
+        self.translator._http=lambda *args,**kwargs:{'TranslationList':[{'Translation':'你好'}]}
+        direct=self.request('/api/config/test-volc',{'volc_ak':'AKLTtest1234','volc_sk':'VOLC_SECRET_KEY'})
+        self.assertTrue(direct['ok'])
+        self.assertIn('你好',direct['message'])
+        self.assertNotIn('VOLC_SECRET_KEY',json.dumps(direct))
+        self.request('/api/config',{'volc_ak':'AKLTtest1234','volc_sk':'VOLC_SECRET_KEY'})
+        self.translator._http=lambda *args,**kwargs:{'ResponseMetadata':{'Error':{'Code':'InvalidAccessKey','Message':'bad VOLC_SECRET_KEY'}}}
+        saved=self.request('/api/config/test-volc',{'volc_ak':'','volc_sk':''})
+        self.assertFalse(saved['ok'])
+        self.assertEqual(saved['code'],'volc_InvalidAccessKey')
+        self.assertNotIn('VOLC_SECRET_KEY',json.dumps(saved))
+
 
 if __name__=='__main__':unittest.main()

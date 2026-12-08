@@ -107,7 +107,7 @@
     if (typeof result.titleTranslation === 'string' && result.titleTranslation.trim()) {
       output.title = englishTitle + '\n' + result.titleTranslation.trim(); output._nickcxmTitleTranslated = true;
     }
-    const names = { apple: 'Apple 本机翻译', baidu: '百度', google: 'Google', mixed: '混合' };
+    const names = { apple: 'Apple 本机翻译', volc: '火山翻译', baidu: '百度', google: 'Google', mixed: '混合' };
     const providers = Array.isArray(result.providers) ? result.providers : [];
     const notices = [];
     if (providers.includes('google')) notices.push('翻译服务：' + providers.map(value => value === 'google' && result.directFallback ? 'Google（设备直连备用）' : names[value] || value).join('、') + (result.cacheHit ? '（缓存）' : ''));
@@ -241,7 +241,7 @@
   function validateResult(result, payload) {
     if (!result || !Array.isArray(result.translations) || result.translations.length > 1000 ||
         !Array.isArray(result.warnings) || !result.warnings.every(x => typeof x === 'string') ||
-        !Array.isArray(result.providers) || !result.providers.every(x => ['apple', 'baidu', 'google', 'mixed'].includes(x)) ||
+        !Array.isArray(result.providers) || !result.providers.every(x => ['apple', 'volc', 'baidu', 'google', 'mixed'].includes(x)) ||
         typeof result.titleTranslation !== 'string') throw new Error('mini 返回的翻译结果格式不正确。');
     const expected = new Set([0, ...payload.paragraphs.map(x => x.id)]);
     for (const piece of result.translations) if (!Array.isArray(piece.ids) || !piece.ids.length ||

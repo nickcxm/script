@@ -22,11 +22,11 @@ class LedgerTest(unittest.TestCase):
 
     def request(self, number, provider='baidu', characters=1000, appid='12345678'):
         return {'id': 'request_test_%08d' % number, 'provider': provider,
-                'appid': appid if provider == 'baidu' else '', 'characters': characters}
+                'appid': appid if provider in ('baidu', 'volc') else '', 'characters': characters}
 
     def open_quota(self, used=0):
         with self.ledger.connect() as db:
-            db.execute('INSERT INTO quotas VALUES (?,?,0,?)', (server.month_now(), '12345678', used))
+            db.execute('INSERT INTO quotas(month,appid,opening,used) VALUES (?,?,0,?)', (server.month_now(), '12345678', used))
 
     def test_current_month_starts_exhausted(self):
         self.assertFalse(self.ledger.reserve(self.request(1))['allowed'])
@@ -86,6 +86,19 @@ class LedgerTest(unittest.TestCase):
         for chars in (0, -1, 6001, 1.5, True, '10'):
             with self.assertRaises(ValueError):
                 self.ledger.reserve(self.request(1, characters=chars))
+
+    def test_volc_starts_at_1500000_and_enforces_limit(self):
+        first = self.ledger.reserve(self.request(1, provider='volc', characters=1000, appid='AKLTvolctest01'))
+        self.assertTrue(first['allowed'])
+        self.assertEqual(first['remaining'], 1499000)
+        with self.ledger.connect() as db:
+            db.execute('UPDATE quotas SET used=1499500 WHERE appid=?', ('AKLTvolctest01',))
+        blocked = self.ledger.reserve(self.request(2, provider='volc', characters=1000, appid='AKLTvolctest01'))
+        self.assertFalse(blocked['allowed'])
+        self.assertEqual(blocked['remaining'], 500)
+        stats = self.ledger.stats(server.month_now())
+        volc_q = next(q for q in stats['quotas'] if q['appid'] == 'AKLTvolctest01')
+        self.assertEqual(volc_q['limit'], 1500000)
 
 
 if __name__ == '__main__':

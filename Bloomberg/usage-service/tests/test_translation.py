@@ -175,7 +175,7 @@ class TranslationTest(unittest.TestCase):
     def test_baidu_src_mapping_survives_translated_marker_changes(self):
         self.config.update({'provider': 'baidu', 'baidu_appid': '12345678', 'baidu_key': 'PRIVATE_TEST_KEY'})
         with self.ledger.connect() as db:
-            db.execute('INSERT INTO quotas VALUES (?,?,0,0)', (month_now(), '12345678'))
+            db.execute('INSERT INTO quotas(month,appid,opening,used) VALUES (?,?,0,0)', (month_now(), '12345678'))
         self.engine._http = lambda *args: {'trans_result': [{'src': '【0】Markets rally', 'dst': '市场上涨'}, {'src': '【1】The market rose today.', 'dst': '【 １ ]今天市场上涨。'}, {'src': '【2】Investors remain cautious.', 'dst': '投资者仍然谨慎。'}]}
         result = self.engine.translate(article())
         self.assertEqual(result['providers'], ['baidu'])
@@ -215,7 +215,7 @@ class TranslationTest(unittest.TestCase):
         self.assertEqual(fresh_config.snapshot()['provider'], 'parallel')
         fresh_config.update({'baidu_appid': '12345678', 'baidu_key': 'PRIVATE_TEST_KEY'})
         with self.ledger.connect() as db:
-            db.execute('INSERT INTO quotas VALUES (?,?,0,0)', (month_now(), '12345678'))
+            db.execute('INSERT INTO quotas(month,appid,opening,used) VALUES (?,?,0,0)', (month_now(), '12345678'))
         engine = Translator(self.ledger, fresh_config, self.apple)
         def fake_http(host, path, deadline, body=None):
             if host == 'translate.googleapis.com':
@@ -268,6 +268,46 @@ class TranslationTest(unittest.TestCase):
         segs = [{'id': i, 'text': 'x' * w} for i, w in enumerate([100, 100, 100, 100, 100, 100])]
         a, b, c = split_three_ways(segs)
         self.assertEqual(([x['id'] for x in a], [x['id'] for x in b], [x['id'] for x in c]), ([0, 1], [2, 3], [4, 5]))
+
+    def test_volc_translation_and_150w_quota_fallback(self):
+        self.config.update({'provider': 'volc', 'volc_ak': 'AKLTtest1234', 'volc_sk': 'VOLC_SECRET'})
+        def fake_volc(host, path, deadline, body=None, headers=None):
+            self.assertEqual(host, 'translate.volcengineapi.com')
+            self.assertIn('HMAC-SHA256 Credential=AKLTtest1234/', headers['Authorization'])
+            texts = json.loads(body.decode())['TextList']
+            return {'TranslationList': [{'Translation': f'火山译文:{t}'} for t in texts]}
+        self.engine._http = fake_volc
+        res = self.engine.translate(article())
+        self.assertTrue(res['complete'])
+        self.assertEqual(res['providers'], ['volc'])
+        self.assertEqual(res['titleTranslation'], '火山译文:Markets rally')
+        with self.ledger.connect() as db:
+            db.execute('UPDATE quotas SET used=1500000 WHERE appid=?', ('AKLTtest1234',))
+        self.engine._http = self.fake_http
+        res2 = self.engine.translate(article(identity='VOLC_QUOTA_EXHAUSTED'))
+        self.assertTrue(res2['complete'])
+        self.assertEqual(res2['providers'], ['google'])
+        self.assertIn('150 万', ' '.join(res2['warnings']))
+
+    def test_parallel_uses_volc_when_configured(self):
+        self.config.update({'provider': 'parallel', 'volc_ak': 'AKLTtest1234', 'volc_sk': 'VOLC_SECRET'})
+        def fake_http(host, path, deadline, body=None, headers=None):
+            if host == 'translate.volcengineapi.com':
+                texts = json.loads(body.decode())['TextList']
+                return {'TranslationList': [{'Translation': f'火山:{t}'} for t in texts]}
+            if host == 'translate.googleapis.com':
+                query = parse_qs(urlsplit(path).query)['q'][0]
+                return [[[f'【{number}】谷歌译文{number}。', 'original'] for number in re.findall('【(\\d+)】', query)]]
+            raise AssertionError(host)
+        self.engine._http = fake_http
+        payload = {
+            'article': {'id': 'PARALLELVOLC1', 'title': 'Title A',
+                        'url': 'https://www.bloomberg.com/news/articles/2026-10-25/parallel-volc', 'updatedAt': '1'},
+            'paragraphs': [{'id': i, 'text': f'Paragraph {i} content.'} for i in range(1, 6)],
+        }
+        res = self.engine.translate(payload)
+        self.assertTrue(res['complete'])
+        self.assertEqual(res['providers'], ['apple', 'google', 'volc'])
 
 
 if __name__ == '__main__': unittest.main()

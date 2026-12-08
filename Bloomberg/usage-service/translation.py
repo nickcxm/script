@@ -1,6 +1,7 @@
 """Translation providers, persistent article archive and request deduplication."""
 import concurrent.futures
 import hashlib
+import hmac
 import datetime as dt
 from collections import Counter
 import http.client
@@ -93,18 +94,31 @@ def make_batches(segments, limit, byte_limit=1_000_000):
     return batches
 
 
-def split_three_ways(segments):
-    """Split segments into 3 balanced contiguous slices for Apple, Baidu and Google."""
+def split_n_ways(segments, parts):
+    """Split segments into up to `parts` balanced contiguous slices by character length."""
     n = len(segments)
-    if n <= 3:
-        return [segments[0:1], segments[1:2], segments[2:3]]
+    if parts <= 1 or n <= 1:
+        return [segments] if segments else []
+    if n <= parts:
+        return [segments[i:i + 1] for i in range(n)] + [[] for _ in range(parts - n)]
     prefix = [0]
     for item in segments:
         prefix.append(prefix[-1] + len(item['text']))
     total = prefix[-1]
-    cut1 = min(range(1, n - 1), key=lambda i: abs(prefix[i] - total / 3))
-    cut2 = min(range(cut1 + 1, n), key=lambda i: abs(prefix[i] - 2 * total / 3))
-    return [segments[:cut1], segments[cut1:cut2], segments[cut2:]]
+    cuts = [0]
+    for k in range(1, parts):
+        prev = cuts[-1]
+        max_cut = n - (parts - k)
+        target = total * k / parts
+        cut = min(range(prev + 1, max_cut + 1), key=lambda i: abs(prefix[i] - target))
+        cuts.append(cut)
+    cuts.append(n)
+    return [segments[cuts[i]:cuts[i + 1]] for i in range(parts)]
+
+
+def split_three_ways(segments):
+    """Split segments into 3 balanced contiguous slices for Apple, Baidu and Google."""
+    return split_n_ways(segments, 3)
 
 
 class Config:
@@ -115,6 +129,8 @@ class Config:
             'provider': 'parallel',
             'baidu_appid': '',
             'baidu_key': '',
+            'volc_ak': '',
+            'volc_sk': '',
             'stock_ingest_url': '',
             'stock_ingest_token': '',
         }
@@ -137,6 +153,8 @@ class Config:
             'provider': data['provider'],
             'baidu_appid': data['baidu_appid'],
             'baidu_key_configured': bool(data['baidu_key']),
+            'volc_ak': data.get('volc_ak', ''),
+            'volc_sk_configured': bool(data.get('volc_sk')),
             'stock_ingest_url': data.get('stock_ingest_url', ''),
             'stock_ingest_token_configured': bool(data.get('stock_ingest_token')),
         }
@@ -144,13 +162,14 @@ class Config:
     def update(self, data):
         allowed_fields = {
             'provider', 'baidu_appid', 'baidu_key', 'clear_baidu_key',
+            'volc_ak', 'volc_sk', 'clear_volc_sk',
             'stock_ingest_url', 'stock_ingest_token', 'clear_stock_ingest_token',
         }
         if set(data) - allowed_fields:
             raise ValueError('Unexpected configuration fields')
         with self.lock:
             new = dict(self.value)
-            if data.get('provider', new['provider']) not in ('parallel', 'apple', 'baidu', 'google'):
+            if data.get('provider', new['provider']) not in ('parallel', 'apple', 'baidu', 'volc', 'google'):
                 raise ValueError('Invalid provider')
             new['provider'] = data.get('provider', new['provider'])
             if 'baidu_appid' in data:
@@ -165,6 +184,18 @@ class Config:
                 if not isinstance(key, str) or len(key) > 512 or re.search(r'[\r\n]', key):
                     raise ValueError('Invalid Baidu key')
                 new['baidu_key'] = key
+            if 'volc_ak' in data:
+                ak = data['volc_ak']
+                if not isinstance(ak, str) or (ak and not re.fullmatch(r'[A-Za-z0-9_-]{4,128}', ak)):
+                    raise ValueError('Invalid Volcengine Access Key')
+                new['volc_ak'] = ak
+            if data.get('clear_volc_sk') is True:
+                new['volc_sk'] = ''
+            if data.get('volc_sk'):
+                sk = data['volc_sk']
+                if not isinstance(sk, str) or len(sk) > 512 or re.search(r'[\r\n]', sk):
+                    raise ValueError('Invalid Volcengine Secret Key')
+                new['volc_sk'] = sk
             if 'stock_ingest_url' in data:
                 ingest_url = data['stock_ingest_url']
                 if not isinstance(ingest_url, str) or len(ingest_url) > 500 or re.search(r'[\r\n]', ingest_url):
@@ -575,13 +606,14 @@ class Translator:
                 self.flights.pop(key, None); event.set()
 
     def _record(self, provider, key, count, config, operation):
-        appid = config['baidu_appid'] if provider == 'baidu' else ''
+        appid = config['baidu_appid'] if provider == 'baidu' else (config.get('volc_ak', '') if provider == 'volc' else '')
         call_id = uuid.uuid4().hex
         ticket = self.ledger.reserve({'id': call_id, 'provider': provider, 'appid': appid, 'characters': count})
         with self.ledger.connect() as db:
             db.execute('UPDATE calls SET article_key=? WHERE id=?', (key, call_id))
         if not ticket['allowed']:
-            raise TranslationFailure('monthly_quota', '百度本月 90 万字符预算已用完。')
+            message = '火山本月 150 万字符预算已用完。' if provider == 'volc' else '百度本月 90 万字符预算已用完。'
+            raise TranslationFailure('monthly_quota', message)
         start = time.monotonic()
         try:
             result = operation()
@@ -595,19 +627,32 @@ class Translator:
             self.ledger.complete({'id': call_id, 'state': 'success', 'elapsed_ms': round((time.monotonic()-start)*1000)})
             return result
 
-    def _http(self, host, path, deadline, body=None):
+    def _http(self, host, path, deadline, body=None, headers=None):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TranslationFailure('timeout', '本篇翻译超时。')
         conn = http.client.HTTPSConnection(host, timeout=min(5, remaining))
         try:
-            conn.request('POST' if body is not None else 'GET', path, body=body,
-                         headers={'Content-Type': 'application/x-www-form-urlencoded'} if body is not None else {'Accept': 'application/json'})
+            req_headers = dict(headers) if headers is not None else (
+                {'Content-Type': 'application/x-www-form-urlencoded'} if body is not None else {'Accept': 'application/json'})
+            conn.request('POST' if body is not None else 'GET', path, body=body, headers=req_headers)
             response = conn.getresponse()
             raw = response.read(2_000_001)
             if response.status != 200 or len(raw) > 2_000_000:
+                if len(raw) <= 2_000_000:
+                    try:
+                        err_data = json.loads(raw)
+                        err_obj = (err_data.get('ResponseMetadata') or {}).get('Error') or {}
+                        if err_obj.get('Code'):
+                            code = re.sub(r'[^A-Za-z0-9_.-]', '', str(err_obj.get('Code')))[:40]
+                            msg = re.sub(r'[\x00-\x1f\x7f]', ' ', str(err_obj.get('Message', '')))[:120]
+                            raise TranslationFailure('http_%s_%s' % (response.status, code), '翻译接口错误 [%s: %s]。' % (code, msg))
+                    except (ValueError, TypeError):
+                        pass
                 raise TranslationFailure('http_%s' % response.status, '翻译接口返回 HTTP %s。' % response.status)
             return json.loads(raw)
+        except TranslationFailure:
+            raise
         except (OSError, ValueError, http.client.HTTPException):
             raise TranslationFailure('network', '翻译接口网络错误或响应无法解析。')
         finally:
@@ -708,11 +753,101 @@ class Translator:
         except TranslationFailure as error:
             return {'ok': False, 'code': error.code, 'message': error.message}
 
-    def _run_engine(self, name, segments, key, config, deadline, warn_unconfigured_baidu=False):
+    @staticmethod
+    def _volc_sign(ak, sk, body_bytes, host='translate.volcengineapi.com', region='cn-north-1',
+                   service='translate', action='TranslateText', version='2020-06-01'):
+        x_date = dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+        short_date = x_date[:8]
+        x_content_sha256 = hashlib.sha256(body_bytes).hexdigest()
+        content_type = 'application/json; charset=utf-8'
+        canonical_query = f'Action={action}&Version={version}'
+        canonical_headers = (
+            f'content-type:{content_type}\n'
+            f'host:{host}\n'
+            f'x-content-sha256:{x_content_sha256}\n'
+            f'x-date:{x_date}\n'
+        )
+        signed_headers = 'content-type;host;x-content-sha256;x-date'
+        canonical_request = '\n'.join([
+            'POST', '/', canonical_query, canonical_headers, signed_headers, x_content_sha256
+        ])
+        credential_scope = f'{short_date}/{region}/{service}/request'
+        string_to_sign = '\n'.join([
+            'HMAC-SHA256', x_date, credential_scope,
+            hashlib.sha256(canonical_request.encode('utf-8')).hexdigest()
+        ])
+        def _hmac(k, m):
+            return hmac.new(k, m.encode('utf-8'), hashlib.sha256).digest()
+        signing_key = _hmac(_hmac(_hmac(_hmac(sk.encode('utf-8'), short_date), region), service), 'request')
+        signature = hmac.new(signing_key, string_to_sign.encode('utf-8'), hashlib.sha256).hexdigest()
+        return {
+            'Host': host,
+            'Content-Type': content_type,
+            'X-Date': x_date,
+            'X-Content-Sha256': x_content_sha256,
+            'Authorization': f'HMAC-SHA256 Credential={ak}/{credential_scope}, SignedHeaders={signed_headers}, Signature={signature}',
+        }
+
+    def _volc_request(self, texts, ak, sk, deadline):
+        body_bytes = json.dumps(
+            {'SourceLanguage': 'en', 'TargetLanguage': 'zh', 'TextList': texts},
+            ensure_ascii=False, separators=(',', ':')
+        ).encode('utf-8')
+        headers = self._volc_sign(ak, sk, body_bytes)
+        raw = self._http('translate.volcengineapi.com', '/?Action=TranslateText&Version=2020-06-01',
+                         deadline, body=body_bytes, headers=headers)
+        err = (raw.get('ResponseMetadata') or {}).get('Error') or {}
+        if err.get('Code'):
+            code = re.sub(r'[^A-Za-z0-9_.-]', '', str(err.get('Code')))[:40]
+            msg = str(err.get('Message', ''))
+            for secret in (sk, ak):
+                if secret:
+                    msg = msg.replace(secret, '[已隐藏]')
+            msg = re.sub(r'[\x00-\x1f\x7f]', ' ', msg)[:160]
+            raise TranslationFailure('volc_' + code, '火山翻译错误 [%s: %s]。' % (code, msg))
+        rows = (raw.get('TranslationList') if isinstance(raw.get('TranslationList'), list)
+                else (raw.get('Result') or {}).get('TranslationList'))
+        if not isinstance(rows, list) or len(rows) != len(texts) or not all(
+                isinstance(x, dict) and isinstance(x.get('Translation'), str) and x['Translation'].strip() for x in rows):
+            raise TranslationFailure('response', '火山翻译结果无法解析。')
+        return [x['Translation'].strip() for x in rows]
+
+    def _volc(self, batch, key, config, deadline):
+        texts = [x['text'] for x in batch]
+        total_chars = sum(len(t) for t in texts)
+        def operation():
+            translated = self._volc_request(texts, config['volc_ak'], config['volc_sk'], deadline)
+            return [{'ids': [x['id']], 'text': t} for x, t in zip(batch, translated)]
+        return self._record('volc', key, total_chars, config, operation)
+
+    def test_volc(self, data=None):
+        data = data or {}
+        if set(data) - {'volc_ak', 'volc_sk'}:
+            raise ValueError('Unexpected fields')
+        saved = self.config.snapshot()
+        raw_ak = data.get('volc_ak', '')
+        raw_sk = data.get('volc_sk', '')
+        if not isinstance(raw_ak, str) or not isinstance(raw_sk, str):
+            raise ValueError('Invalid credentials')
+        ak = raw_ak.strip() or saved.get('volc_ak', '')
+        sk = raw_sk.strip() or saved.get('volc_sk', '')
+        if not ak or not sk:
+            return {'ok': False, 'code': 'missing_credentials', 'message': '请先填写火山 Access Key 和 Secret Key。'}
+        if not re.fullmatch(r'[A-Za-z0-9_-]{4,128}', ak) or len(sk) > 512 or re.search(r'[\r\n]', sk):
+            return {'ok': False, 'code': 'invalid_credentials', 'message': '火山 Access Key 或 Secret Key 格式无效。'}
+        try:
+            translated = self._volc_request(['Hello'], ak, sk, time.monotonic() + 8)
+            return {'ok': True, 'message': '火山测试成功：Hello → %s' % translated[0]}
+        except TranslationFailure as error:
+            return {'ok': False, 'code': error.code, 'message': error.message}
+
+    def _run_engine(self, name, segments, key, config, deadline, warn_unconfigured=False):
         if not segments or time.monotonic() >= deadline:
             return [], set(), []
         if name == 'baidu' and not (config['baidu_appid'] and config['baidu_key']):
-            return [], set(), (['未配置百度 APP ID 或密钥。'] if warn_unconfigured_baidu else [])
+            return [], set(), (['未配置百度 APP ID 或密钥。'] if warn_unconfigured else [])
+        if name == 'volc' and not (config.get('volc_ak') and config.get('volc_sk')):
+            return [], set(), (['未配置火山 Access Key 或 Secret Key。'] if warn_unconfigured else [])
         stage_pieces, warnings = [], []
         stage_expected, stage_done = Counter(), Counter()
         def accepted(batch, result):
@@ -742,6 +877,13 @@ class Translator:
                 for batch in batches:
                     result = self._baidu(batch, key, config, deadline)
                     accepted(batch, result)
+            elif name == 'volc':
+                raw_batches = make_batches(segments, 4000, 12000)
+                batches = [b[i:i + 16] for b in raw_batches for i in range(0, len(b), 16)]
+                stage_expected.update(x['id'] for batch in batches for x in batch)
+                for batch in batches:
+                    result = self._volc(batch, key, config, deadline)
+                    accepted(batch, result)
             else:
                 batches = make_batches(segments, 1200)
                 stage_expected.update(x['id'] for batch in batches for x in batch)
@@ -762,10 +904,10 @@ class Translator:
         covered = {i for piece in valid for i in piece['ids']}
         return valid, covered, warnings
 
-    def _run_baidu_or_google(self, segments, key, config, deadline):
+    def _run_with_google_fallback(self, primary_name, segments, key, config, deadline):
         if not segments or time.monotonic() >= deadline:
             return [], set(), []
-        pieces, covered, warnings = self._run_engine('baidu', segments, key, config, deadline)
+        pieces, covered, warnings = self._run_engine(primary_name, segments, key, config, deadline)
         missing = [x for x in segments if x['id'] not in covered]
         if missing and time.monotonic() < deadline:
             fb_pieces, fb_covered, fb_warnings = self._run_engine('google', missing, key, config, deadline)
@@ -780,41 +922,53 @@ class Translator:
         pieces, warnings = [], []
         provider = config['provider']
         if provider == 'parallel':
-            apple_segs, baidu_segs, google_segs = split_three_ways(all_segments)
-            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
-                f_apple = pool.submit(self._run_engine, 'apple', apple_segs, key, config, deadline)
-                f_baidu = pool.submit(self._run_baidu_or_google, baidu_segs, key, config, deadline)
-                f_google = pool.submit(self._run_engine, 'google', google_segs, key, config, deadline)
-                apple_pieces, apple_covered, apple_warnings = f_apple.result()
-                pieces.extend(apple_pieces)
-                warnings.extend(apple_warnings)
-                apple_ok = len(apple_covered) == len(apple_segs)
-                for future in (f_baidu, f_google):
-                    part_pieces, _, part_warnings = future.result()
+            has_volc = bool(config.get('volc_ak') and config.get('volc_sk'))
+            has_baidu = bool(config['baidu_appid'] and config['baidu_key'])
+            slot_engines = ['apple']
+            if has_volc:
+                slot_engines.append('volc')
+            if has_baidu or not has_volc:
+                slot_engines.append('baidu')
+            slot_engines.append('google')
+            slices = split_n_ways(all_segments, len(slot_engines))
+            healthy = {}
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(slot_engines)) as pool:
+                futures = []
+                for eng, segs in zip(slot_engines, slices):
+                    if eng in ('volc', 'baidu'):
+                        futures.append((eng, segs, pool.submit(self._run_with_google_fallback, eng, segs, key, config, deadline)))
+                    else:
+                        futures.append((eng, segs, pool.submit(self._run_engine, eng, segs, key, config, deadline)))
+                for eng, segs, future in futures:
+                    part_pieces, part_covered, part_warnings = future.result()
                     pieces.extend(part_pieces)
                     warnings.extend(part_warnings)
+                    healthy[eng] = (len(part_covered) == len(segs))
             covered = {i for piece in pieces for i in piece['ids']}
             remaining = [x for x in all_segments if x['id'] not in covered]
-            if remaining and time.monotonic() < deadline and apple_ok:
-                fb_pieces, fb_covered, fb_warnings = self._run_engine('apple', remaining, key, config, deadline)
-                pieces.extend(fb_pieces)
-                warnings.extend(fb_warnings)
-                covered |= fb_covered
-                remaining = [x for x in all_segments if x['id'] not in covered]
-            if remaining and time.monotonic() < deadline:
-                fb_pieces, fb_covered, fb_warnings = self._run_engine('google', remaining, key, config, deadline)
+            rescue_order = [eng for eng in ('apple', 'volc', 'baidu', 'google')
+                            if healthy.get(eng, False) or eng == 'google']
+            for eng in rescue_order:
+                if not remaining or time.monotonic() >= deadline:
+                    break
+                fb_pieces, fb_covered, fb_warnings = self._run_engine(eng, remaining, key, config, deadline)
                 pieces.extend(fb_pieces)
                 warnings.extend(fb_warnings)
                 covered |= fb_covered
                 remaining = [x for x in all_segments if x['id'] not in covered]
             pieces = [piece for _, piece in sorted(enumerate(pieces), key=lambda item: (min(item[1]['ids']), item[0]))]
         else:
-            chain = {'apple': ['apple', 'baidu', 'google'], 'baidu': ['baidu', 'google'], 'google': ['google']}[provider]
+            chain = {
+                'apple': ['apple', 'volc', 'baidu', 'google'],
+                'volc': ['volc', 'baidu', 'google'],
+                'baidu': ['baidu', 'google'],
+                'google': ['google'],
+            }[provider]
             for name in chain:
                 if not remaining or time.monotonic() >= deadline:
                     break
                 stage_pieces, covered, stage_warnings = self._run_engine(
-                    name, remaining, key, config, deadline, warn_unconfigured_baidu=(provider == 'baidu'))
+                    name, remaining, key, config, deadline, warn_unconfigured=(provider == name))
                 pieces.extend(stage_pieces)
                 warnings.extend(stage_warnings)
                 remaining = [x for x in remaining if x['id'] not in covered]

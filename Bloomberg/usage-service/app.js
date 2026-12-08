@@ -8,7 +8,7 @@ const duration = (value) =>
       ? (value / 1000).toFixed(2) + " s"
       : Math.round(value) + " ms";
 const provider = (name) =>
-  ({ parallel: "三路并发", apple: "Apple 本机", baidu: "百度", google: "Google", mixed: "混合" })[
+  ({ parallel: "多路并发", apple: "Apple 本机", volc: "火山", baidu: "百度", google: "Google", mixed: "混合" })[
     name
   ] || name;
 const states = {
@@ -86,18 +86,19 @@ async function load() {
     }
     $("quotas").replaceChildren();
     if (!data.quotas.length)
-      $("quotas").append(node("p", "暂无百度 APP ID；首次申请时自动登记。"));
+      $("quotas").append(node("p", "暂无配额记录；首次调用百度或火山时自动登记。"));
     for (const q of data.quotas) {
+      const qLimit = q.limit || data.limit;
       const div = node("div", undefined, "quota"),
         bar = node("progress");
-      bar.max = data.limit;
+      bar.max = qLimit;
       bar.value = q.opening + q.used;
       bar.setAttribute("aria-label", q.appid + " 已占用额度");
       div.append(
-        node("strong", q.appid),
+        node("strong", `${provider(q.provider || "baidu")} · ${q.appid}`),
         node(
           "p",
-          `剩余 ${fmt(q.remaining)} / ${fmt(data.limit)} · 本服务占用 ${fmt(q.used)} · 历史补录 ${fmt(q.opening)}`,
+          `剩余 ${fmt(q.remaining)} / ${fmt(qLimit)} · 本服务占用 ${fmt(q.used)} · 历史补录 ${fmt(q.opening)}`,
         ),
         bar,
       );
@@ -105,7 +106,7 @@ async function load() {
     }
     fillTable(
       "totals",
-      ["apple", "baidu", "google"]
+      ["apple", "volc", "baidu", "google"]
         .map(
           (name) =>
             data.totals.find((row) => row.provider === name) || {
@@ -278,11 +279,15 @@ async function loadConfig() {
     if (!settingsLoaded) {
       $("provider").value = data.provider;
       $("baidu-appid").value = data.baidu_appid;
+      $("volc-ak").value = data.volc_ak || "";
       settingsLoaded = true;
     }
     $("baidu-key").placeholder = data.baidu_key_configured
       ? "已有密钥，留空保持不变"
       : "尚未配置百度密钥";
+    $("volc-sk").placeholder = data.volc_sk_configured
+      ? "已有密钥，留空保持不变"
+      : "尚未配置火山密钥";
   } catch (error) {
     $("apple-status").textContent = "语言包检测失败：" + error.message;
   }
@@ -296,6 +301,9 @@ $("settings").addEventListener("submit", async (event) => {
       baidu_appid: $("baidu-appid").value.trim(),
       baidu_key: $("baidu-key").value.trim(),
       clear_baidu_key: $("clear-key").checked,
+      volc_ak: $("volc-ak").value.trim(),
+      volc_sk: $("volc-sk").value.trim(),
+      clear_volc_sk: $("clear-volc-sk").checked,
     };
     const response = await fetch("/api/config", {
       method: "POST",
@@ -305,6 +313,8 @@ $("settings").addEventListener("submit", async (event) => {
     if (!response.ok) throw new Error("HTTP " + response.status);
     $("baidu-key").value = "";
     $("clear-key").checked = false;
+    $("volc-sk").value = "";
+    $("clear-volc-sk").checked = false;
     $("settings-status").textContent = "已保存，下一次翻译生效。";
     await loadConfig();
   } catch (error) {
@@ -312,6 +322,24 @@ $("settings").addEventListener("submit", async (event) => {
   }
 });
 $("check-apple").addEventListener("click", loadConfig);
+$("test-volc").addEventListener("click", async () => {
+  $("settings-status").textContent = "正在测试火山密钥…";
+  try {
+    const response = await fetch("/api/config/test-volc", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        volc_ak: $("volc-ak").value.trim(),
+        volc_sk: $("volc-sk").value.trim(),
+      }),
+    });
+    if (!response.ok) throw new Error("HTTP " + response.status);
+    const data = await response.json();
+    $("settings-status").textContent = data.message || (data.ok ? "火山测试成功。" : "火山测试失败。");
+  } catch (error) {
+    $("settings-status").textContent = "测试请求失败：" + error.message;
+  }
+});
 $("test-baidu").addEventListener("click", async () => {
   $("settings-status").textContent = "正在测试百度密钥…";
   try {
