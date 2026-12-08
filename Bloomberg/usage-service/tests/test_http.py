@@ -97,5 +97,20 @@ class HTTPTest(unittest.TestCase):
         self.assertEqual(saved['code'],'volc_InvalidAccessKey')
         self.assertNotIn('VOLC_SECRET_KEY',json.dumps(saved))
 
+    def test_ali_key_test_endpoint_uses_form_or_saved_and_hides_secret(self):
+        missing=self.request('/api/config/test-ali',{'ali_ak':'','ali_sk':''})
+        self.assertFalse(missing['ok'])
+        self.translator._http=lambda *args,**kwargs:{'Code':'200','TranslatedList':[{'index':'0','code':'200','translated':'你好'}]}
+        direct=self.request('/api/config/test-ali',{'ali_ak':'LTAI5tTestAK01','ali_sk':'ALI_SECRET_KEY'})
+        self.assertTrue(direct['ok'])
+        self.assertIn('你好',direct['message'])
+        self.assertNotIn('ALI_SECRET_KEY',json.dumps(direct))
+        self.request('/api/config',{'ali_ak':'LTAI5tTestAK01','ali_sk':'ALI_SECRET_KEY'})
+        self.translator._http=lambda *args,**kwargs:{'Code':'InvalidAccessKeyId','Message':'bad ALI_SECRET_KEY'}
+        saved=self.request('/api/config/test-ali',{'ali_ak':'','ali_sk':''})
+        self.assertFalse(saved['ok'])
+        self.assertEqual(saved['code'],'ali_InvalidAccessKeyId')
+        self.assertNotIn('ALI_SECRET_KEY',json.dumps(saved))
+
 
 if __name__=='__main__':unittest.main()

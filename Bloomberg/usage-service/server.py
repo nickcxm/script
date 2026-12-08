@@ -13,7 +13,7 @@ from translation import Config, Translator, TranslationFailure
 
 ROOT = Path(__file__).resolve().parent
 LIMIT = 900_000
-LIMITS = {'baidu': 900_000, 'volc': 1_500_000}
+LIMITS = {'baidu': 900_000, 'volc': 1_500_000, 'ali_general': 900_000, 'ali_pro': 900_000}
 TZ = dt.timezone(dt.timedelta(hours=8))
 
 
@@ -46,6 +46,18 @@ class Ledger:
             quota_columns = {row[1] for row in db.execute('PRAGMA table_info(quotas)')}
             if 'provider' not in quota_columns:
                 db.execute("ALTER TABLE quotas ADD COLUMN provider TEXT NOT NULL DEFAULT 'baidu'")
+            pk_cols = [row[1] for row in sorted(db.execute('PRAGMA table_info(quotas)'), key=lambda r: r[5]) if row[5] > 0]
+            if pk_cols != ['month', 'provider', 'appid']:
+                db.executescript('''
+                CREATE TABLE quotas_v2 (
+                    month TEXT NOT NULL, provider TEXT NOT NULL DEFAULT 'baidu', appid TEXT NOT NULL,
+                    opening INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY(month, provider, appid));
+                INSERT INTO quotas_v2(month, provider, appid, opening, used)
+                    SELECT month, provider, appid, opening, used FROM quotas;
+                DROP TABLE quotas;
+                ALTER TABLE quotas_v2 RENAME TO quotas;
+                ''')
             db.execute('INSERT OR IGNORE INTO settings VALUES (?,?)',
                        ('exhausted_month', month_now()))
 
@@ -61,9 +73,11 @@ class Ledger:
         if not isinstance(call_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{16,100}', call_id):
             raise ValueError('Invalid request id')
         provider, appid, count = data.get('provider'), data.get('appid', ''), data.get('characters')
-        if provider not in ('apple', 'baidu', 'google', 'volc') or not isinstance(appid, str):
+        if provider not in ('apple', 'baidu', 'google', 'volc', 'ali_general', 'ali_pro') or not isinstance(appid, str):
             raise ValueError('Invalid provider or appid')
-        if (provider == 'baidu' and not re.fullmatch(r'\d{1,40}', appid)) or (provider == 'volc' and not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', appid)) or (provider in ('apple', 'google') and appid):
+        if ((provider == 'baidu' and not re.fullmatch(r'\d{1,40}', appid))
+                or (provider in ('volc', 'ali_general', 'ali_pro') and not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', appid))
+                or (provider in ('apple', 'google') and appid)):
             raise ValueError('Invalid appid')
         if type(count) is not int or not 0 < count <= 6000:
             raise ValueError('characters must be 1..6000 Unicode characters')
@@ -81,12 +95,14 @@ class Ledger:
                 limit = LIMITS[provider]
                 exhausted = db.execute("SELECT value FROM settings WHERE key='exhausted_month'").fetchone()[0]
                 opening = limit if (provider == 'baidu' and month == exhausted) else 0
-                db.execute('INSERT OR IGNORE INTO quotas(month,appid,opening,provider) VALUES (?,?,?,?)',
-                           (month, appid, opening, provider))
-                quota = db.execute('SELECT opening,used FROM quotas WHERE month=? AND appid=?', (month, appid)).fetchone()
+                db.execute('INSERT OR IGNORE INTO quotas(month,provider,appid,opening) VALUES (?,?,?,?)',
+                           (month, provider, appid, opening))
+                quota = db.execute('SELECT opening,used FROM quotas WHERE month=? AND provider=? AND appid=?',
+                                   (month, provider, appid)).fetchone()
                 allowed = quota['opening'] + quota['used'] + count <= limit
                 if allowed:
-                    db.execute('UPDATE quotas SET used=used+? WHERE month=? AND appid=?', (count, month, appid))
+                    db.execute('UPDATE quotas SET used=used+? WHERE month=? AND provider=? AND appid=?',
+                               (count, month, provider, appid))
                 remaining = max(0, limit - quota['opening'] - quota['used'] - (count if allowed else 0))
             db.execute('INSERT INTO calls(id,created_at,month,provider,appid,characters,state) VALUES(?,?,?,?,?,?,?)',
                        (call_id, now, month, provider, appid, count, 'reserved' if allowed else 'blocked'))
@@ -225,6 +241,8 @@ class Handler(BaseHTTPRequestHandler):
                 result = self.server.translator.test_baidu(data)
             elif self.path == '/api/config/test-volc':
                 result = self.server.translator.test_volc(data)
+            elif self.path == '/api/config/test-ali':
+                result = self.server.translator.test_ali(data)
             elif self.path == '/api/reserve':
                 result = self.server.ledger.reserve(data)
             elif self.path == '/api/complete':

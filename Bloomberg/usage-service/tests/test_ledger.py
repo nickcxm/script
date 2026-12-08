@@ -100,6 +100,22 @@ class LedgerTest(unittest.TestCase):
         volc_q = next(q for q in stats['quotas'] if q['appid'] == 'AKLTvolctest01')
         self.assertEqual(volc_q['limit'], 1500000)
 
+    def test_ali_general_and_pro_share_ak_but_track_separate_900k_quotas(self):
+        req_gen = {'id': 'request_ali_gen_0001', 'provider': 'ali_general', 'appid': 'LTAI5tTestAK01', 'characters': 1000}
+        req_pro = {'id': 'request_ali_pro_0001', 'provider': 'ali_pro', 'appid': 'LTAI5tTestAK01', 'characters': 2000}
+        r_gen = self.ledger.reserve(req_gen)
+        r_pro = self.ledger.reserve(req_pro)
+        self.assertTrue(r_gen['allowed'])
+        self.assertTrue(r_pro['allowed'])
+        self.assertEqual(r_gen['remaining'], 899000)
+        self.assertEqual(r_pro['remaining'], 898000)
+        stats = self.ledger.stats(server.month_now())
+        ali_qs = {q['provider']: q for q in stats['quotas'] if q['appid'] == 'LTAI5tTestAK01'}
+        self.assertEqual(ali_qs['ali_general']['used'], 1000)
+        self.assertEqual(ali_qs['ali_pro']['used'], 2000)
+        self.assertEqual(ali_qs['ali_general']['limit'], 900000)
+        self.assertEqual(ali_qs['ali_pro']['limit'], 900000)
+
 
 if __name__ == '__main__':
     unittest.main()

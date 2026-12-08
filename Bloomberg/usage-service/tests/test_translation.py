@@ -325,5 +325,30 @@ class TranslationTest(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertIn('冷却期', ' '.join(second['warnings']))
 
+    def test_ali_pro_and_general_batch_translation_and_parallel(self):
+        self.config.update({'provider': 'parallel', 'ali_ak': 'LTAI5tTestAK01', 'ali_sk': 'ALI_SECRET'})
+        seen_api_types = []
+        def fake_ali(host, path, deadline, body=None, headers=None):
+            self.assertEqual(host, 'mt.cn-hangzhou.aliyuncs.com')
+            form = parse_qs(body.decode())
+            self.assertEqual(form['Action'][0], 'GetBatchTranslate')
+            seen_api_types.append((form['ApiType'][0], form['Scene'][0]))
+            src_map = json.loads(form['SourceText'][0])
+            prefix = '专业' if form['ApiType'][0] == 'translate_ecommerce' else '通用'
+            return {'Code': 200, 'TranslatedList': [
+                {'index': k, 'code': '200', 'translated': f'{prefix}:{v}'} for k, v in src_map.items()
+            ]}
+        self.engine._http = fake_ali
+        payload = {
+            'article': {'id': 'ALI_PARALLEL_1', 'title': 'Title A',
+                        'url': 'https://www.bloomberg.com/news/articles/2026-10-25/ali-parallel', 'updatedAt': '1'},
+            'paragraphs': [{'id': i, 'text': f'Paragraph {i} content.'} for i in range(1, 6)],
+        }
+        res = self.engine.translate(payload)
+        self.assertTrue(res['complete'])
+        self.assertEqual(res['providers'], ['ali_general', 'ali_pro', 'apple'])
+        self.assertIn(('translate_ecommerce', 'finance'), seen_api_types)
+        self.assertIn(('translate_standard', 'general'), seen_api_types)
+
 
 if __name__ == '__main__': unittest.main()

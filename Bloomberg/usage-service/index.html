@@ -36,9 +36,11 @@
           <form id="settings" class="settings-form">
             <label
               >优先服务<select id="provider">
-                <option value="parallel">多路并发（本机 + 火山/百度 + Google，推荐）</option>
+                <option value="parallel">多路并发（本机 + 火山 + 阿里 + 百度，推荐）</option>
                 <option value="apple">Apple 本机翻译</option>
                 <option value="volc">火山翻译</option>
+                <option value="ali_pro">阿里专业版</option>
+                <option value="ali_general">阿里通用版</option>
                 <option value="baidu">百度</option>
                 <option value="google">Google</option>
               </select></label
@@ -80,9 +82,28 @@
                 type="checkbox"
               />清除已保存的火山密钥</label
             >
+            <label
+              >阿里 AccessKey ID<input
+                id="ali-ak"
+                autocomplete="off"
+            /></label>
+            <label
+              >阿里 AccessKey Secret<input
+                id="ali-sk"
+                type="password"
+                autocomplete="new-password"
+                placeholder="留空保持现有密钥"
+            /></label>
+            <label class="checkbox"
+              ><input
+                id="clear-ali-sk"
+                type="checkbox"
+              />清除已保存的阿里密钥</label
+            >
             <div class="controls">
               <button type="submit">保存设置</button
               ><button id="test-volc" type="button">测试火山密钥</button
+              ><button id="test-ali" type="button">测试阿里密钥</button
               ><button id="test-baidu" type="button">测试百度密钥</button
               ><button id="check-apple" type="button">检测语言包</button>
             </div>

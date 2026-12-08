@@ -8,7 +8,7 @@ const duration = (value) =>
       ? (value / 1000).toFixed(2) + " s"
       : Math.round(value) + " ms";
 const provider = (name) =>
-  ({ parallel: "多路并发", apple: "Apple 本机", volc: "火山", baidu: "百度", google: "Google", mixed: "混合" })[
+  ({ parallel: "多路并发", apple: "Apple 本机", volc: "火山", ali_pro: "阿里专业版", ali_general: "阿里通用版", baidu: "百度", google: "Google", mixed: "混合" })[
     name
   ] || name;
 const states = {
@@ -86,7 +86,7 @@ async function load() {
     }
     $("quotas").replaceChildren();
     if (!data.quotas.length)
-      $("quotas").append(node("p", "暂无配额记录；首次调用百度或火山时自动登记。"));
+      $("quotas").append(node("p", "暂无配额记录；首次调用百度、火山或阿里时自动登记。"));
     for (const q of data.quotas) {
       const qLimit = q.limit || data.limit;
       const div = node("div", undefined, "quota"),
@@ -106,7 +106,7 @@ async function load() {
     }
     fillTable(
       "totals",
-      ["apple", "volc", "baidu", "google"]
+      ["apple", "volc", "ali_pro", "ali_general", "baidu", "google"]
         .map(
           (name) =>
             data.totals.find((row) => row.provider === name) || {
@@ -280,6 +280,7 @@ async function loadConfig() {
       $("provider").value = data.provider;
       $("baidu-appid").value = data.baidu_appid;
       $("volc-ak").value = data.volc_ak || "";
+      $("ali-ak").value = data.ali_ak || "";
       settingsLoaded = true;
     }
     $("baidu-key").placeholder = data.baidu_key_configured
@@ -288,6 +289,9 @@ async function loadConfig() {
     $("volc-sk").placeholder = data.volc_sk_configured
       ? "已有密钥，留空保持不变"
       : "尚未配置火山密钥";
+    $("ali-sk").placeholder = data.ali_sk_configured
+      ? "已有密钥，留空保持不变"
+      : "尚未配置阿里密钥";
   } catch (error) {
     $("apple-status").textContent = "语言包检测失败：" + error.message;
   }
@@ -304,6 +308,9 @@ $("settings").addEventListener("submit", async (event) => {
       volc_ak: $("volc-ak").value.trim(),
       volc_sk: $("volc-sk").value.trim(),
       clear_volc_sk: $("clear-volc-sk").checked,
+      ali_ak: $("ali-ak").value.trim(),
+      ali_sk: $("ali-sk").value.trim(),
+      clear_ali_sk: $("clear-ali-sk").checked,
     };
     const response = await fetch("/api/config", {
       method: "POST",
@@ -315,6 +322,8 @@ $("settings").addEventListener("submit", async (event) => {
     $("clear-key").checked = false;
     $("volc-sk").value = "";
     $("clear-volc-sk").checked = false;
+    $("ali-sk").value = "";
+    $("clear-ali-sk").checked = false;
     $("settings-status").textContent = "已保存，下一次翻译生效。";
     await loadConfig();
   } catch (error) {
@@ -336,6 +345,24 @@ $("test-volc").addEventListener("click", async () => {
     if (!response.ok) throw new Error("HTTP " + response.status);
     const data = await response.json();
     $("settings-status").textContent = data.message || (data.ok ? "火山测试成功。" : "火山测试失败。");
+  } catch (error) {
+    $("settings-status").textContent = "测试请求失败：" + error.message;
+  }
+});
+$("test-ali").addEventListener("click", async () => {
+  $("settings-status").textContent = "正在测试阿里密钥…";
+  try {
+    const response = await fetch("/api/config/test-ali", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        ali_ak: $("ali-ak").value.trim(),
+        ali_sk: $("ali-sk").value.trim(),
+      }),
+    });
+    if (!response.ok) throw new Error("HTTP " + response.status);
+    const data = await response.json();
+    $("settings-status").textContent = data.message || (data.ok ? "阿里测试成功。" : "阿里测试失败。");
   } catch (error) {
     $("settings-status").textContent = "测试请求失败：" + error.message;
   }

@@ -1,4 +1,5 @@
 """Translation providers, persistent article archive and request deduplication."""
+import base64
 import concurrent.futures
 import hashlib
 import hmac
@@ -15,7 +16,7 @@ import threading
 import time
 import uuid
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import Request as UrlRequest, urlopen
 
 ROOT = Path(__file__).resolve().parent
@@ -132,6 +133,8 @@ class Config:
             'baidu_key': '',
             'volc_ak': '',
             'volc_sk': '',
+            'ali_ak': '',
+            'ali_sk': '',
             'stock_ingest_url': '',
             'stock_ingest_token': '',
         }
@@ -156,6 +159,8 @@ class Config:
             'baidu_key_configured': bool(data['baidu_key']),
             'volc_ak': data.get('volc_ak', ''),
             'volc_sk_configured': bool(data.get('volc_sk')),
+            'ali_ak': data.get('ali_ak', ''),
+            'ali_sk_configured': bool(data.get('ali_sk')),
             'stock_ingest_url': data.get('stock_ingest_url', ''),
             'stock_ingest_token_configured': bool(data.get('stock_ingest_token')),
         }
@@ -164,13 +169,14 @@ class Config:
         allowed_fields = {
             'provider', 'baidu_appid', 'baidu_key', 'clear_baidu_key',
             'volc_ak', 'volc_sk', 'clear_volc_sk',
+            'ali_ak', 'ali_sk', 'clear_ali_sk',
             'stock_ingest_url', 'stock_ingest_token', 'clear_stock_ingest_token',
         }
         if set(data) - allowed_fields:
             raise ValueError('Unexpected configuration fields')
         with self.lock:
             new = dict(self.value)
-            if data.get('provider', new['provider']) not in ('parallel', 'apple', 'baidu', 'volc', 'google'):
+            if data.get('provider', new['provider']) not in ('parallel', 'apple', 'baidu', 'volc', 'ali_general', 'ali_pro', 'google'):
                 raise ValueError('Invalid provider')
             new['provider'] = data.get('provider', new['provider'])
             if 'baidu_appid' in data:
@@ -197,6 +203,18 @@ class Config:
                 if not isinstance(sk, str) or len(sk) > 512 or re.search(r'[\r\n]', sk):
                     raise ValueError('Invalid Volcengine Secret Key')
                 new['volc_sk'] = sk
+            if 'ali_ak' in data:
+                ak = data['ali_ak']
+                if not isinstance(ak, str) or (ak and not re.fullmatch(r'[A-Za-z0-9_-]{4,128}', ak)):
+                    raise ValueError('Invalid Aliyun AccessKey ID')
+                new['ali_ak'] = ak
+            if data.get('clear_ali_sk') is True:
+                new['ali_sk'] = ''
+            if data.get('ali_sk'):
+                sk = data['ali_sk']
+                if not isinstance(sk, str) or len(sk) > 512 or re.search(r'[\r\n]', sk):
+                    raise ValueError('Invalid Aliyun AccessKey Secret')
+                new['ali_sk'] = sk
             if 'stock_ingest_url' in data:
                 ingest_url = data['stock_ingest_url']
                 if not isinstance(ingest_url, str) or len(ingest_url) > 500 or re.search(r'[\r\n]', ingest_url):
@@ -558,6 +576,8 @@ class Translator:
         self.flights, self.flight_lock = {}, threading.Lock()
         self.baidu_lock, self.baidu_start = threading.Lock(), 0
         self.volc_lock = threading.Lock()
+        self.ali_general_lock = threading.Lock()
+        self.ali_pro_lock = threading.Lock()
         self.google_lock = threading.Lock()
         self.google_cooldown_until = 0.0
         self.google_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
@@ -610,14 +630,25 @@ class Translator:
                 self.flights.pop(key, None); event.set()
 
     def _record(self, provider, key, count, config, operation):
-        appid = config['baidu_appid'] if provider == 'baidu' else (config.get('volc_ak', '') if provider == 'volc' else '')
+        if provider == 'baidu':
+            appid = config['baidu_appid']
+        elif provider == 'volc':
+            appid = config.get('volc_ak', '')
+        elif provider in ('ali_general', 'ali_pro'):
+            appid = config.get('ali_ak', '')
+        else:
+            appid = ''
         call_id = uuid.uuid4().hex
         ticket = self.ledger.reserve({'id': call_id, 'provider': provider, 'appid': appid, 'characters': count})
         with self.ledger.connect() as db:
             db.execute('UPDATE calls SET article_key=? WHERE id=?', (key, call_id))
         if not ticket['allowed']:
-            message = '火山本月 150 万字符预算已用完。' if provider == 'volc' else '百度本月 90 万字符预算已用完。'
-            raise TranslationFailure('monthly_quota', message)
+            quota_msgs = {
+                'volc': '火山本月 150 万字符预算已用完。',
+                'ali_general': '阿里通用版本月 90 万字符预算已用完。',
+                'ali_pro': '阿里专业版本月 90 万字符预算已用完。',
+            }
+            raise TranslationFailure('monthly_quota', quota_msgs.get(provider, '百度本月 90 万字符预算已用完。'))
         start = time.monotonic()
         try:
             result = operation()
@@ -650,6 +681,10 @@ class Translator:
                         if err_obj.get('Code'):
                             code = re.sub(r'[^A-Za-z0-9_.-]', '', str(err_obj.get('Code')))[:40]
                             msg = re.sub(r'[\x00-\x1f\x7f]', ' ', str(err_obj.get('Message', '')))[:120]
+                            raise TranslationFailure('http_%s_%s' % (response.status, code), '翻译接口错误 [%s: %s]。' % (code, msg))
+                        if err_data.get('Code'):
+                            code = re.sub(r'[^A-Za-z0-9_.-]', '', str(err_data.get('Code')))[:40]
+                            msg = re.sub(r'[\x00-\x1f\x7f]', ' ', str(err_data.get('Message', '')))[:120]
                             raise TranslationFailure('http_%s_%s' % (response.status, code), '翻译接口错误 [%s: %s]。' % (code, msg))
                     except (ValueError, TypeError):
                         pass
@@ -854,6 +889,96 @@ class Translator:
         except TranslationFailure as error:
             return {'ok': False, 'code': error.code, 'message': error.message}
 
+    @staticmethod
+    def _ali_sign(ak, sk, extra_params):
+        params = {
+            'Format': 'JSON',
+            'Version': '2018-10-12',
+            'AccessKeyId': ak,
+            'SignatureMethod': 'HMAC-SHA1',
+            'Timestamp': dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+            'SignatureVersion': '1.0',
+            'SignatureNonce': uuid.uuid4().hex,
+        }
+        params.update(extra_params)
+        pct = lambda s: quote(str(s), safe='-_.~')
+        canonical = '&'.join(f'{pct(k)}={pct(v)}' for k, v in sorted(params.items()))
+        string_to_sign = 'POST&%2F&' + pct(canonical)
+        sig = base64.b64encode(hmac.new((sk + '&').encode('utf-8'), string_to_sign.encode('utf-8'), hashlib.sha1).digest()).decode('utf-8')
+        params['Signature'] = sig
+        return urlencode(params).encode('utf-8')
+
+    def _ali_batch_request(self, api_type, scene, texts, ak, sk, deadline):
+        source_map = {str(i): t for i, t in enumerate(texts)}
+        body = self._ali_sign(ak, sk, {
+            'Action': 'GetBatchTranslate',
+            'ApiType': api_type,
+            'FormatType': 'text',
+            'Scene': scene,
+            'SourceLanguage': 'en',
+            'TargetLanguage': 'zh',
+            'SourceText': json.dumps(source_map, ensure_ascii=False, separators=(',', ':')),
+        })
+        raw = self._http('mt.cn-hangzhou.aliyuncs.com', '/', deadline, body=body,
+                         headers={'Content-Type': 'application/x-www-form-urlencoded'})
+        code = str(raw.get('Code', ''))
+        if code and code != '200':
+            safe_code = re.sub(r'[^A-Za-z0-9_.-]', '', code)[:40] or 'unknown'
+            msg = str(raw.get('Message', ''))
+            for secret in (sk, ak):
+                if secret:
+                    msg = msg.replace(secret, '[已隐藏]')
+            msg = re.sub(r'[\x00-\x1f\x7f]', ' ', msg)[:160]
+            raise TranslationFailure('ali_' + safe_code, '阿里翻译错误 [Code=%s; %s]。' % (safe_code, msg))
+        rows = raw.get('TranslatedList')
+        if not isinstance(rows, list):
+            raise TranslationFailure('response', '阿里批量翻译结果无法解析。')
+        by_idx = {}
+        for row in rows:
+            if isinstance(row, dict) and str(row.get('code', '200')) == '200':
+                idx = str(row.get('index', ''))
+                val = row.get('translated', '')
+                if idx and isinstance(val, str) and val.strip():
+                    by_idx[idx] = val.strip()
+        if set(by_idx) != set(source_map):
+            raise TranslationFailure('response', '阿里批量翻译段落无法匹配。')
+        return [by_idx[str(i)] for i in range(len(texts))]
+
+    def _ali(self, provider_name, batch, key, config, deadline):
+        api_type, scene, lock = (
+            ('translate_ecommerce', 'finance', self.ali_pro_lock) if provider_name == 'ali_pro'
+            else ('translate_standard', 'general', self.ali_general_lock)
+        )
+        texts = [x['text'] for x in batch]
+        total_chars = sum(len(t) for t in texts)
+        with lock:
+            def operation():
+                translated = self._ali_batch_request(api_type, scene, texts, config['ali_ak'], config['ali_sk'], deadline)
+                return [{'ids': [x['id']], 'text': t} for x, t in zip(batch, translated)]
+            return self._record(provider_name, key, total_chars, config, operation)
+
+    def test_ali(self, data=None):
+        data = data or {}
+        if set(data) - {'ali_ak', 'ali_sk'}:
+            raise ValueError('Unexpected fields')
+        saved = self.config.snapshot()
+        raw_ak = data.get('ali_ak', '')
+        raw_sk = data.get('ali_sk', '')
+        if not isinstance(raw_ak, str) or not isinstance(raw_sk, str):
+            raise ValueError('Invalid credentials')
+        ak = raw_ak.strip() or saved.get('ali_ak', '')
+        sk = raw_sk.strip() or saved.get('ali_sk', '')
+        if not ak or not sk:
+            return {'ok': False, 'code': 'missing_credentials', 'message': '请先填写阿里 AccessKey ID 和 AccessKey Secret。'}
+        if not re.fullmatch(r'[A-Za-z0-9_-]{4,128}', ak) or len(sk) > 512 or re.search(r'[\r\n]', sk):
+            return {'ok': False, 'code': 'invalid_credentials', 'message': '阿里 AccessKey ID 或 Secret 格式无效。'}
+        try:
+            gen_res = self._ali_batch_request('translate_standard', 'general', ['Hello'], ak, sk, time.monotonic() + 8)[0]
+            pro_res = self._ali_batch_request('translate_ecommerce', 'finance', ['Hello'], ak, sk, time.monotonic() + 8)[0]
+            return {'ok': True, 'message': '阿里测试成功：通用版(Hello→%s) / 专业版(Hello→%s)' % (gen_res, pro_res)}
+        except TranslationFailure as error:
+            return {'ok': False, 'code': error.code, 'message': error.message}
+
     def _run_engine(self, name, segments, key, config, deadline, warn_unconfigured=False):
         if not segments or time.monotonic() >= deadline:
             return [], set(), []
@@ -861,6 +986,8 @@ class Translator:
             return [], set(), (['未配置百度 APP ID 或密钥。'] if warn_unconfigured else [])
         if name == 'volc' and not (config.get('volc_ak') and config.get('volc_sk')):
             return [], set(), (['未配置火山 Access Key 或 Secret Key。'] if warn_unconfigured else [])
+        if name in ('ali_general', 'ali_pro') and not (config.get('ali_ak') and config.get('ali_sk')):
+            return [], set(), (['未配置阿里 AccessKey ID 或 Secret。'] if warn_unconfigured else [])
         stage_pieces, warnings = [], []
         stage_expected, stage_done = Counter(), Counter()
         def accepted(batch, result):
@@ -896,6 +1023,23 @@ class Translator:
                 stage_expected.update(x['id'] for batch in batches for x in batch)
                 for batch in batches:
                     result = self._volc(batch, key, config, deadline)
+                    accepted(batch, result)
+            elif name in ('ali_general', 'ali_pro'):
+                # GetBatchTranslate limits each item to <=1000 chars and <=50 items per request.
+                pieces_900 = []
+                for item in segments:
+                    for chunk in split_source(item['text'].replace('\n', ' '), 900):
+                        pieces_900.append({'id': item['id'], 'text': chunk})
+                batches, current, cur_chars = [], [], 0
+                for entry in pieces_900:
+                    if current and (len(current) >= 50 or cur_chars + len(entry['text']) > 4500 or any(x['id'] == entry['id'] for x in current)):
+                        batches.append(current); current = []; cur_chars = 0
+                    current.append(entry); cur_chars += len(entry['text'])
+                if current:
+                    batches.append(current)
+                stage_expected.update(x['id'] for batch in batches for x in batch)
+                for batch in batches:
+                    result = self._ali(name, batch, key, config, deadline)
                     accepted(batch, result)
             else:
                 batches = make_batches(segments, 1200)
@@ -936,9 +1080,13 @@ class Translator:
         if provider == 'parallel':
             has_volc = bool(config.get('volc_ak') and config.get('volc_sk'))
             has_baidu = bool(config['baidu_appid'] and config['baidu_key'])
+            has_ali = bool(config.get('ali_ak') and config.get('ali_sk'))
             slot_engines = ['apple']
             if has_volc:
                 slot_engines.append('volc')
+            if has_ali:
+                slot_engines.append('ali_pro')
+                slot_engines.append('ali_general')
             if has_baidu:
                 slot_engines.append('baidu')
             slices = split_n_ways(all_segments, len(slot_engines))
@@ -946,7 +1094,7 @@ class Translator:
             with concurrent.futures.ThreadPoolExecutor(max_workers=len(slot_engines)) as pool:
                 futures = []
                 for eng, segs in zip(slot_engines, slices):
-                    if eng in ('volc', 'baidu'):
+                    if eng in ('volc', 'baidu', 'ali_pro', 'ali_general'):
                         futures.append((eng, segs, pool.submit(self._run_with_google_fallback, eng, segs, key, config, deadline)))
                     else:
                         futures.append((eng, segs, pool.submit(self._run_engine, eng, segs, key, config, deadline)))
@@ -957,7 +1105,7 @@ class Translator:
                     healthy[eng] = (len(part_covered) == len(segs))
             covered = {i for piece in pieces for i in piece['ids']}
             remaining = [x for x in all_segments if x['id'] not in covered]
-            rescue_order = [eng for eng in ('apple', 'volc', 'baidu') if healthy.get(eng, False)]
+            rescue_order = [eng for eng in ('apple', 'volc', 'ali_pro', 'ali_general', 'baidu') if healthy.get(eng, False)]
             if time.monotonic() >= self.google_cooldown_until:
                 rescue_order.append('google')
             for eng in rescue_order:
@@ -971,8 +1119,10 @@ class Translator:
             pieces = [piece for _, piece in sorted(enumerate(pieces), key=lambda item: (min(item[1]['ids']), item[0]))]
         else:
             chain = {
-                'apple': ['apple', 'volc', 'baidu', 'google'],
-                'volc': ['volc', 'baidu', 'google'],
+                'apple': ['apple', 'volc', 'ali_pro', 'ali_general', 'baidu', 'google'],
+                'volc': ['volc', 'ali_pro', 'baidu', 'google'],
+                'ali_pro': ['ali_pro', 'ali_general', 'google'],
+                'ali_general': ['ali_general', 'google'],
                 'baidu': ['baidu', 'google'],
                 'google': ['google'],
             }[provider]
