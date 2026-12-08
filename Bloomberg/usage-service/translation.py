@@ -556,7 +556,9 @@ class Translator:
         self.ingest_queue = StockIngestQueue(ledger, self.archive, config, sender=ingest_sender)
         self.flights, self.flight_lock = {}, threading.Lock()
         self.baidu_lock, self.baidu_start = threading.Lock(), 0
-        self.google_pool = concurrent.futures.ThreadPoolExecutor(max_workers=3)
+        self.volc_lock = threading.Lock()
+        self.google_lock = threading.Lock()
+        self.google_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         self.active = threading.BoundedSemaphore(8)
 
     def translate(self, payload):
@@ -662,17 +664,18 @@ class Translator:
         if time.monotonic() >= deadline:
             raise TranslationFailure('timeout', '本篇翻译超时。')
         query = '\n'.join('【%s】%s' % (x['id'], x['text']) for x in batch)
-        def operation():
-            raw = self._http('translate.googleapis.com', '/translate_a/single?' + urlencode(
-                {'client': 'gtx', 'sl': 'en', 'tl': 'zh-CN', 'dt': 't', 'q': query}), deadline)
-            try:
-                text = ''.join(x[0] for x in raw[0]).strip()
-                if not text:
-                    raise ValueError()
-            except (TypeError, IndexError, ValueError):
-                raise TranslationFailure('response', 'Google 翻译结果无法解析。')
-            return align(text, [x['id'] for x in batch])
-        return self._record('google', key, len(query), config, operation)
+        with self.google_lock:
+            def operation():
+                raw = self._http('translate.googleapis.com', '/translate_a/single?' + urlencode(
+                    {'client': 'gtx', 'sl': 'en', 'tl': 'zh-CN', 'dt': 't', 'q': query}), deadline)
+                try:
+                    text = ''.join(x[0] for x in raw[0]).strip()
+                    if not text:
+                        raise ValueError()
+                except (TypeError, IndexError, ValueError):
+                    raise TranslationFailure('response', 'Google 翻译结果无法解析。')
+                return align(text, [x['id'] for x in batch])
+            return self._record('google', key, len(query), config, operation)
 
     def _baidu(self, batch, key, config, deadline):
         query = '\n'.join('【%s】%s' % (x['id'], x['text']) for x in batch)
@@ -815,10 +818,11 @@ class Translator:
     def _volc(self, batch, key, config, deadline):
         texts = [x['text'] for x in batch]
         total_chars = sum(len(t) for t in texts)
-        def operation():
-            translated = self._volc_request(texts, config['volc_ak'], config['volc_sk'], deadline)
-            return [{'ids': [x['id']], 'text': t} for x, t in zip(batch, translated)]
-        return self._record('volc', key, total_chars, config, operation)
+        with self.volc_lock:
+            def operation():
+                translated = self._volc_request(texts, config['volc_ak'], config['volc_sk'], deadline)
+                return [{'ids': [x['id']], 'text': t} for x, t in zip(batch, translated)]
+            return self._record('volc', key, total_chars, config, operation)
 
     def test_volc(self, data=None):
         data = data or {}
@@ -887,12 +891,11 @@ class Translator:
             else:
                 batches = make_batches(segments, 1200)
                 stage_expected.update(x['id'] for batch in batches for x in batch)
-                futures = [self.google_pool.submit(self._google, batch, key, config, deadline) for batch in batches[:48]]
                 if len(batches) > 48:
                     warnings.append('文章过长，部分内容超过本次翻译批次数量限制。')
-                for batch, future in zip(batches, futures):
+                for batch in batches[:48]:
                     try:
-                        result = future.result()
+                        result = self._google(batch, key, config, deadline)
                         accepted(batch, result)
                     except TranslationFailure as error:
                         warnings.append(error.message)
