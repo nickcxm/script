@@ -20,6 +20,7 @@ from urllib.request import Request as UrlRequest, urlopen
 
 ROOT = Path(__file__).resolve().parent
 TZ = dt.timezone(dt.timedelta(hours=8))
+GOOGLE_COOLDOWN_SECONDS = 3600
 MARKER = re.compile(r'[【\[［]\s*(?:[pPＰｐ]\s*)?([0-9０-９](?:[ \t]*[0-9０-９])*)\s*[】\]］]')
 
 
@@ -558,6 +559,7 @@ class Translator:
         self.baidu_lock, self.baidu_start = threading.Lock(), 0
         self.volc_lock = threading.Lock()
         self.google_lock = threading.Lock()
+        self.google_cooldown_until = 0.0
         self.google_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         self.active = threading.BoundedSemaphore(8)
 
@@ -663,11 +665,18 @@ class Translator:
     def _google(self, batch, key, config, deadline):
         if time.monotonic() >= deadline:
             raise TranslationFailure('timeout', '本篇翻译超时。')
-        query = '\n'.join('【%s】%s' % (x['id'], x['text']) for x in batch)
         with self.google_lock:
+            if time.monotonic() < self.google_cooldown_until:
+                raise TranslationFailure('google_cooldown', 'Google 处于 429 冷却期，已暂停请求。')
+            query = '\n'.join('【%s】%s' % (x['id'], x['text']) for x in batch)
             def operation():
-                raw = self._http('translate.googleapis.com', '/translate_a/single?' + urlencode(
-                    {'client': 'gtx', 'sl': 'en', 'tl': 'zh-CN', 'dt': 't', 'q': query}), deadline)
+                try:
+                    raw = self._http('translate.googleapis.com', '/translate_a/single?' + urlencode(
+                        {'client': 'gtx', 'sl': 'en', 'tl': 'zh-CN', 'dt': 't', 'q': query}), deadline)
+                except TranslationFailure as error:
+                    if error.code == 'http_429':
+                        self.google_cooldown_until = time.monotonic() + GOOGLE_COOLDOWN_SECONDS
+                    raise
                 try:
                     text = ''.join(x[0] for x in raw[0]).strip()
                     if not text:
@@ -930,9 +939,8 @@ class Translator:
             slot_engines = ['apple']
             if has_volc:
                 slot_engines.append('volc')
-            if has_baidu or not has_volc:
+            if has_baidu:
                 slot_engines.append('baidu')
-            slot_engines.append('google')
             slices = split_n_ways(all_segments, len(slot_engines))
             healthy = {}
             with concurrent.futures.ThreadPoolExecutor(max_workers=len(slot_engines)) as pool:
@@ -949,8 +957,9 @@ class Translator:
                     healthy[eng] = (len(part_covered) == len(segs))
             covered = {i for piece in pieces for i in piece['ids']}
             remaining = [x for x in all_segments if x['id'] not in covered]
-            rescue_order = [eng for eng in ('apple', 'volc', 'baidu', 'google')
-                            if healthy.get(eng, False) or eng == 'google']
+            rescue_order = [eng for eng in ('apple', 'volc', 'baidu') if healthy.get(eng, False)]
+            if time.monotonic() >= self.google_cooldown_until:
+                rescue_order.append('google')
             for eng in rescue_order:
                 if not remaining or time.monotonic() >= deadline:
                     break

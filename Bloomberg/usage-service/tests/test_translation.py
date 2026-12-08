@@ -234,7 +234,7 @@ class TranslationTest(unittest.TestCase):
             }
             result = engine.translate(payload)
             self.assertTrue(result['complete'])
-            self.assertEqual(result['providers'], ['apple', 'baidu', 'google'])
+            self.assertEqual(result['providers'], ['apple', 'baidu'])
             self.assertEqual([x['ids'] for x in result['translations']], [[0], [1], [2], [3], [4], [5]])
         finally:
             engine.google_pool.shutdown(wait=True)
@@ -307,7 +307,23 @@ class TranslationTest(unittest.TestCase):
         }
         res = self.engine.translate(payload)
         self.assertTrue(res['complete'])
-        self.assertEqual(res['providers'], ['apple', 'google', 'volc'])
+        self.assertEqual(res['providers'], ['apple', 'volc'])
+
+    def test_google_429_enters_cooldown_and_skips_requests(self):
+        self.config.update({'provider': 'google'})
+        calls = []
+        def fail_429(*args, **kwargs):
+            calls.append(1)
+            raise TranslationFailure('http_429', '翻译接口返回 HTTP 429。')
+        self.engine._http = fail_429
+        first = self.engine.translate(article(identity='COOLDOWN1'))
+        self.assertFalse(first['complete'])
+        self.assertEqual(len(calls), 1)
+        self.assertGreater(self.engine.google_cooldown_until, time.monotonic())
+        second = self.engine.translate(article(identity='COOLDOWN2'))
+        self.assertFalse(second['complete'])
+        self.assertEqual(len(calls), 1)
+        self.assertIn('冷却期', ' '.join(second['warnings']))
 
 
 if __name__ == '__main__': unittest.main()
