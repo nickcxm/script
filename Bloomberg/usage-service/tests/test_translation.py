@@ -254,6 +254,16 @@ class TranslationTest(unittest.TestCase):
         self.assertTrue(result['complete'])
         self.assertEqual(result['providers'], ['google'])
 
+    def test_parallel_google_429_falls_back_to_apple(self):
+        self.config.update({'provider': 'parallel'})
+        def fail_google(host, path, deadline, body=None):
+            raise TranslationFailure('http_429', '翻译接口返回 HTTP 429。')
+        self.engine._http = fail_google
+        result = self.engine.translate(article())
+        self.assertTrue(result['complete'])
+        self.assertEqual(result['providers'], ['apple'])
+        self.assertEqual([x['ids'] for x in result['translations']], [[0], [1], [2]])
+
     def test_split_three_ways_balances_by_characters(self):
         segs = [{'id': i, 'text': 'x' * w} for i, w in enumerate([100, 100, 100, 100, 100, 100])]
         a, b, c = split_three_ways(segs)

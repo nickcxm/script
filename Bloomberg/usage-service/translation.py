@@ -747,12 +747,22 @@ class Translator:
                 f_apple = pool.submit(self._run_engine, 'apple', apple_segs, key, config, deadline)
                 f_baidu = pool.submit(self._run_baidu_or_google, baidu_segs, key, config, deadline)
                 f_google = pool.submit(self._run_engine, 'google', google_segs, key, config, deadline)
-                for future in (f_apple, f_baidu, f_google):
+                apple_pieces, apple_covered, apple_warnings = f_apple.result()
+                pieces.extend(apple_pieces)
+                warnings.extend(apple_warnings)
+                apple_ok = len(apple_covered) == len(apple_segs)
+                for future in (f_baidu, f_google):
                     part_pieces, _, part_warnings = future.result()
                     pieces.extend(part_pieces)
                     warnings.extend(part_warnings)
             covered = {i for piece in pieces for i in piece['ids']}
             remaining = [x for x in all_segments if x['id'] not in covered]
+            if remaining and time.monotonic() < deadline and apple_ok:
+                fb_pieces, fb_covered, fb_warnings = self._run_engine('apple', remaining, key, config, deadline)
+                pieces.extend(fb_pieces)
+                warnings.extend(fb_warnings)
+                covered |= fb_covered
+                remaining = [x for x in all_segments if x['id'] not in covered]
             if remaining and time.monotonic() < deadline:
                 fb_pieces, fb_covered, fb_warnings = self._run_engine('google', remaining, key, config, deadline)
                 pieces.extend(fb_pieces)
