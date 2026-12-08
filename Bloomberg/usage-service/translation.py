@@ -13,7 +13,9 @@ import subprocess
 import threading
 import time
 import uuid
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
+from urllib.request import Request as UrlRequest, urlopen
 
 ROOT = Path(__file__).resolve().parent
 TZ = dt.timezone(dt.timedelta(hours=8))
@@ -95,21 +97,42 @@ class Config:
     def __init__(self, path):
         self.path = Path(path)
         self.lock = threading.RLock()
-        self.value = {'provider': 'apple', 'baidu_appid': '', 'baidu_key': ''}
+        self.value = {
+            'provider': 'apple',
+            'baidu_appid': '',
+            'baidu_key': '',
+            'stock_ingest_url': '',
+            'stock_ingest_token': '',
+        }
         if self.path.exists():
             self.value.update(json.loads(self.path.read_text()))
 
     def snapshot(self):
         with self.lock:
-            return dict(self.value)
+            data = dict(self.value)
+        # 允许通过环境变量覆盖 Stock 上报地址与认证密钥
+        if os.environ.get('STOCK_INGEST_URL'):
+            data['stock_ingest_url'] = os.environ['STOCK_INGEST_URL'].strip()
+        if os.environ.get('STOCK_INGEST_TOKEN'):
+            data['stock_ingest_token'] = os.environ['STOCK_INGEST_TOKEN'].strip()
+        return data
 
     def public(self):
         data = self.snapshot()
-        return {'provider': data['provider'], 'baidu_appid': data['baidu_appid'],
-                'baidu_key_configured': bool(data['baidu_key'])}
+        return {
+            'provider': data['provider'],
+            'baidu_appid': data['baidu_appid'],
+            'baidu_key_configured': bool(data['baidu_key']),
+            'stock_ingest_url': data.get('stock_ingest_url', ''),
+            'stock_ingest_token_configured': bool(data.get('stock_ingest_token')),
+        }
 
     def update(self, data):
-        if set(data) - {'provider', 'baidu_appid', 'baidu_key', 'clear_baidu_key'}:
+        allowed_fields = {
+            'provider', 'baidu_appid', 'baidu_key', 'clear_baidu_key',
+            'stock_ingest_url', 'stock_ingest_token', 'clear_stock_ingest_token',
+        }
+        if set(data) - allowed_fields:
             raise ValueError('Unexpected configuration fields')
         with self.lock:
             new = dict(self.value)
@@ -128,6 +151,22 @@ class Config:
                 if not isinstance(key, str) or len(key) > 512 or re.search(r'[\r\n]', key):
                     raise ValueError('Invalid Baidu key')
                 new['baidu_key'] = key
+            if 'stock_ingest_url' in data:
+                ingest_url = data['stock_ingest_url']
+                if not isinstance(ingest_url, str) or len(ingest_url) > 500 or re.search(r'[\r\n]', ingest_url):
+                    raise ValueError('Invalid stock ingest URL')
+                if ingest_url:
+                    parsed = urlsplit(ingest_url)
+                    if parsed.scheme not in ('http', 'https') or not parsed.netloc:
+                        raise ValueError('Invalid stock ingest URL')
+                new['stock_ingest_url'] = ingest_url.strip()
+            if data.get('clear_stock_ingest_token') is True:
+                new['stock_ingest_token'] = ''
+            if data.get('stock_ingest_token'):
+                token = data['stock_ingest_token']
+                if not isinstance(token, str) or len(token) > 512 or re.search(r'[\r\n]', token):
+                    raise ValueError('Invalid stock ingest token')
+                new['stock_ingest_token'] = token
             self.path.parent.mkdir(parents=True, exist_ok=True)
             temporary = self.path.with_suffix('.tmp')
             fd = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -280,11 +319,196 @@ def validate_article(data):
                         'updatedAt': article.get('updatedAt', ''), 'publishedAt': article.get('publishedAt', '')}, 'paragraphs': normalized}
 
 
+class StockIngestQueue:
+    """持久化异步上报队列：复用 Archive 已存原文与译文，不重复保存正文。"""
+
+    def __init__(self, ledger, archive, config, sender=None):
+        self.ledger = ledger
+        self.archive = archive
+        self.config = config
+        self.sender = sender or self._default_send
+        self._wakeup = threading.Event()
+        self._stop = threading.Event()
+        self._thread = None
+        self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+        self._in_flight = set()
+        self._lock = threading.Lock()
+        with self.ledger.connect() as db:
+            db.executescript('''
+            CREATE TABLE IF NOT EXISTS ingest_queue (
+                article_key TEXT PRIMARY KEY,
+                status TEXT NOT NULL DEFAULT 'pending',
+                attempt_count INTEGER NOT NULL DEFAULT 0,
+                next_retry_at REAL NOT NULL DEFAULT 0,
+                last_error TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS ingest_queue_due ON ingest_queue(status, next_retry_at);
+            ''')
+
+    def _default_send(self, url, token, payload):
+        body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+        headers = {'Content-Type': 'application/json; charset=utf-8'}
+        if token:
+            headers['X-Ingest-Token'] = token
+        req = UrlRequest(url, data=body, headers=headers, method='POST')
+        try:
+            with urlopen(req, timeout=10) as resp:
+                if not 200 <= resp.status < 300:
+                    raise RuntimeError('http_%s' % resp.status)
+        except HTTPError as err:
+            raise RuntimeError('http_%s' % err.code) from err
+        except URLError as err:
+            raise RuntimeError('network_%s' % type(err.reason).__name__) from err
+
+    def enqueue(self, key):
+        """将已翻译完成的文章 key 放入待上报队列，不阻塞翻译返回。"""
+        cfg = self.config.snapshot()
+        if not cfg.get('stock_ingest_url'):
+            return
+        now_iso = dt.datetime.now(TZ).isoformat(timespec='seconds')
+        with self.ledger.connect() as db:
+            db.execute(
+                '''INSERT OR IGNORE INTO ingest_queue
+                   (article_key, status, attempt_count, next_retry_at, last_error, created_at, updated_at)
+                   VALUES (?, 'pending', 0, 0, '', ?, ?)''',
+                (key, now_iso, now_iso),
+            )
+        self._wakeup.set()
+
+    def _build_payload(self, item):
+        source = item['source']
+        result = item['result']
+        article = source['article']
+        paragraphs = sorted(source.get('paragraphs', []), key=lambda p: p['id'])
+        original = '\n\n'.join(p['text'].strip() for p in paragraphs if p.get('text', '').strip())
+        # 按段落 ID 顺序拼接译文，标题放在首行（若译文存在）
+        trans_parts = []
+        title_trans = (result.get('titleTranslation') or '').strip()
+        if title_trans:
+            trans_parts.append(title_trans)
+        body_pieces = [
+            piece for piece in result.get('translations', [])
+            if piece.get('ids') != [0] and (piece.get('text') or '').strip()
+        ]
+        body_pieces.sort(key=lambda piece: min(piece.get('ids') or [999999]))
+        trans_parts.extend(piece['text'].strip() for piece in body_pieces)
+        translation = '\n\n'.join(trans_parts)
+        return {
+            'source': 'bloomberg',
+            'sourceUrl': article['url'],
+            'title': article['title'],
+            'original': original,
+            'translation': translation,
+            'translatedAt': item.get('last_seen') or dt.datetime.now(TZ).isoformat(timespec='seconds'),
+            'readingStatus': 'opened',
+            'client': 'ios',
+        }
+
+    def _deliver_one(self, key):
+        try:
+            cfg = self.config.snapshot()
+            url = cfg.get('stock_ingest_url', '')
+            if not url:
+                return
+            item = self.archive.get(key)
+            now_iso = dt.datetime.now(TZ).isoformat(timespec='seconds')
+            if not item or not item.get('result', {}).get('complete'):
+                with self.ledger.connect() as db:
+                    db.execute(
+                        "UPDATE ingest_queue SET status='skipped', last_error='incomplete', updated_at=? WHERE article_key=?",
+                        (now_iso, key),
+                    )
+                return
+            payload = self._build_payload(item)
+            self.sender(url, cfg.get('stock_ingest_token', ''), payload)
+            with self.ledger.connect() as db:
+                db.execute(
+                    "UPDATE ingest_queue SET status='sent', last_error='', updated_at=? WHERE article_key=?",
+                    (now_iso, key),
+                )
+        except Exception as exc:
+            # 指数退避重试，日志仅记录错误类型，不输出任何文章正文
+            now_ts = time.time()
+            now_iso = dt.datetime.now(TZ).isoformat(timespec='seconds')
+            err_code = re.sub(r'[\r\n\x00-\x1f]+', ' ', str(exc))[:120] or type(exc).__name__
+            with self.ledger.connect() as db:
+                row = db.execute('SELECT attempt_count FROM ingest_queue WHERE article_key=?', (key,)).fetchone()
+                attempts = (row['attempt_count'] if row else 0) + 1
+                delay = min(3600, 15 * (2 ** min(attempts - 1, 8)))
+                db.execute(
+                    "UPDATE ingest_queue SET status='pending', attempt_count=?, next_retry_at=?, last_error=?, updated_at=? WHERE article_key=?",
+                    (attempts, now_ts + delay, err_code, now_iso, key),
+                )
+        finally:
+            with self._lock:
+                self._in_flight.discard(key)
+
+    def process_once(self):
+        """扫描到期任务并异步派发，限制最大并发为 2。"""
+        cfg = self.config.snapshot()
+        if not cfg.get('stock_ingest_url'):
+            return 0
+        now_ts = time.time()
+        with self.ledger.connect() as db:
+            rows = db.execute(
+                "SELECT article_key FROM ingest_queue WHERE status='pending' AND next_retry_at<=? ORDER BY next_retry_at ASC LIMIT 4",
+                (now_ts,),
+            ).fetchall()
+        futures = []
+        for row in rows:
+            key = row['article_key']
+            with self._lock:
+                if key in self._in_flight or len(self._in_flight) >= 2:
+                    continue
+                self._in_flight.add(key)
+            futures.append(self._pool.submit(self._deliver_one, key))
+        for future in futures:
+            future.result()
+        return len(futures)
+
+    def status(self):
+        with self.ledger.connect() as db:
+            rows = db.execute('SELECT status, COUNT(*) AS cnt FROM ingest_queue GROUP BY status').fetchall()
+            counts = {row['status']: row['cnt'] for row in rows}
+        return {
+            'configured': bool(self.config.snapshot().get('stock_ingest_url')),
+            'pending': counts.get('pending', 0),
+            'sent': counts.get('sent', 0),
+            'skipped': counts.get('skipped', 0),
+        }
+
+    def _loop(self):
+        while not self._stop.is_set():
+            try:
+                self.process_once()
+            except Exception:
+                pass
+            self._wakeup.wait(timeout=5)
+            self._wakeup.clear()
+
+    def start(self):
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._loop, name='stock-ingest-worker', daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._stop.set()
+        self._wakeup.set()
+        if self._thread:
+            self._thread.join(timeout=2)
+        self._pool.shutdown(wait=True)
+
+
 class Translator:
-    def __init__(self, ledger, config, apple=None):
+    def __init__(self, ledger, config, apple=None, ingest_sender=None):
         self.ledger, self.config = ledger, config
         self.archive = Archive(ledger)
         self.apple = apple or AppleWorker()
+        self.ingest_queue = StockIngestQueue(ledger, self.archive, config, sender=ingest_sender)
         self.flights, self.flight_lock = {}, threading.Lock()
         self.baidu_lock, self.baidu_start = threading.Lock(), 0
         self.google_pool = concurrent.futures.ThreadPoolExecutor(max_workers=3)
@@ -297,6 +521,8 @@ class Translator:
         existing = self.archive.get(key)
         if existing and existing['status'] == 'complete':
             self.archive.hit(key)
+            # 缓存命中时也确保已进入上报队列（已发送的会自动跳过）
+            self.ingest_queue.enqueue(key)
             return dict(existing['result'], cacheHit=True)
         with self.flight_lock:
             event = self.flights.get(key)
@@ -309,6 +535,8 @@ class Translator:
             existing = self.archive.get(key)
             if existing and existing['result'].get('translations'):
                 self.archive.hit(key)
+                if existing['status'] == 'complete':
+                    self.ingest_queue.enqueue(key)
                 return dict(existing['result'], cacheHit=True)
             raise TranslationFailure('translation_failed', '本次文章翻译未成功。')
         try:
@@ -318,10 +546,13 @@ class Translator:
                 cached = self.archive.get(key)
                 if cached and cached['status'] == 'complete':
                     self.archive.hit(key)
+                    self.ingest_queue.enqueue(key)
                     return dict(cached['result'], cacheHit=True)
                 self.archive.start(key, source)
                 result = self._translate(key, source, config, time.monotonic() + 40)
                 self.archive.finish(key, result)
+                if result.get('complete'):
+                    self.ingest_queue.enqueue(key)
                 return result
             finally:
                 self.active.release()

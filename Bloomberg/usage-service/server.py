@@ -161,6 +161,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send(200, {'ok': True, 'month': month_now(), 'version': '20261025-backend-1'})
         elif url.path == '/api/config':
             self.send(200, dict(self.server.translator.config.public(), apple=self.server.translator.apple.status()))
+        elif url.path == '/api/ingest/status':
+            self.send(200, self.server.translator.ingest_queue.status())
         elif url.path == '/api/articles':
             try:
                 offset = int(parse_qs(url.query).get('offset', ['0'])[0])
@@ -227,8 +229,12 @@ def main():
     server = ThreadingHTTPServer(('0.0.0.0', int(os.environ.get('PORT', '18746'))), Handler)
     server.ledger = ledger
     server.translator = Translator(ledger, Config(Path(ledger.path).parent / 'config.json'))
+    server.translator.ingest_queue.start()
     print('Translation usage listening on port %s' % server.server_port, flush=True)
-    server.serve_forever()
+    try:
+        server.serve_forever()
+    finally:
+        server.translator.ingest_queue.stop()
 
 
 if __name__ == '__main__':
