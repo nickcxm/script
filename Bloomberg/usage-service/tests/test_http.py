@@ -112,5 +112,30 @@ class HTTPTest(unittest.TestCase):
         self.assertEqual(saved['code'],'ali_InvalidAccessKeyId')
         self.assertNotIn('ALI_SECRET_KEY',json.dumps(saved))
 
+    def test_openai_chat_completions_random_baidu_or_ali_general_and_stream(self):
+        self.request('/api/config',{'baidu_appid':'12345678','baidu_key':'BD_SECRET','ali_ak':'LTAI5tTestAK01','ali_sk':'ALI_SECRET'})
+        with self.ledger.connect() as db:
+            from server import month_now
+            db.execute("INSERT OR IGNORE INTO quotas(month,provider,appid,opening,used) VALUES (?,?,?,0,0)",(month_now(),'baidu','12345678'))
+        def fake_http(host,path,deadline,body=None,headers=None):
+            if host=='fanyi-api.baidu.com':
+                return {'trans_result':[{'src':'Hello','dst':'百度:你好'}]}
+            if host=='mt.cn-hangzhou.aliyuncs.com':
+                return {'Code':'200','TranslatedList':[{'index':'0','code':'200','translated':'阿里:你好'}]}
+            raise AssertionError(host)
+        self.translator._http=fake_http
+        seen=set()
+        for _ in range(12):
+            res=self.request('/v1/chat/completions',{'model':'gpt-4o-mini','messages':[{'role':'system','content':'Translate to Simplified Chinese.'},{'role':'user','content':'Hello'}]})
+            self.assertEqual(res['object'],'chat.completion')
+            seen.add(res['provider'])
+            self.assertIn(res['choices'][0]['message']['content'],('百度:你好','阿里:你好'))
+        self.assertTrue(seen.issubset({'baidu','ali_general'}))
+        req=Request(self.base+'/v1/chat/completions',data=json.dumps({'model':'gpt-4o-mini','stream':True,'messages':[{'role':'user','content':'Hello'}]}).encode(),headers={'Content-Type':'application/json'})
+        with urlopen(req,timeout=5) as resp:
+            raw=resp.read().decode()
+        self.assertIn('chat.completion.chunk',raw)
+        self.assertIn('data: [DONE]',raw)
+
 
 if __name__=='__main__':unittest.main()

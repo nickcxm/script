@@ -9,6 +9,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import random
 import re
 import select
 import subprocess
@@ -296,6 +297,135 @@ class AppleWorker:
             return self.request({'op': 'status'}, timeout=4)
         except TranslationFailure as error:
             return {'ok': False, 'code': error.code, 'message': error.message}
+
+    @staticmethod
+    def _extract_openai_input(messages):
+        if not isinstance(messages, list) or not messages:
+            raise ValueError('messages required')
+        system_parts, user_text = [], ''
+        for msg in messages:
+            if not isinstance(msg, dict):
+                continue
+            role = msg.get('role', '')
+            content = msg.get('content', '')
+            if isinstance(content, list):
+                content = ''.join(
+                    p.get('text', '') for p in content if isinstance(p, dict) and p.get('type') == 'text'
+                )
+            if not isinstance(content, str):
+                continue
+            if role == 'system':
+                system_parts.append(content)
+            elif role == 'user':
+                user_text = content
+        user_text = user_text.strip()
+        if not user_text:
+            raise ValueError('user message text required')
+        if len(user_text) > 50_000:
+            raise ValueError('text too long')
+        return '\n'.join(system_parts), user_text
+
+    @staticmethod
+    def _detect_target_language(system_prompt, text):
+        hint = system_prompt.lower()
+        if re.search(r'(?:into|to)\s+english|翻译[成为]英[文语]', hint):
+            return 'en'
+        if re.search(r'(?:into|to)\s+japanese|翻译[成为]日[文语]', hint):
+            return 'ja'
+        if re.search(r'(?:into|to)\s+korean|翻译[成为]韩[文语]', hint):
+            return 'ko'
+        if re.search(r'(?:into|to)\s+(?:simplified\s+|traditional\s+)?chinese|翻译[成为](?:简体|繁体)?中[文语]', hint):
+            return 'zh'
+        cjk = len(re.findall(r'[\u4e00-\u9fff]', text))
+        latin = len(re.findall(r'[A-Za-z]', text))
+        return 'en' if cjk > latin else 'zh'
+
+    def _translate_plain_baidu(self, text, target_lang, config, deadline):
+        to_lang = {'ja': 'jp', 'ko': 'kor'}.get(target_lang, target_lang)
+        chunks = []
+        buf = ''
+        for ch in text:
+            cand = buf + ch
+            if buf and (len(cand) > 1800 or len(cand.encode('utf-8')) > 5500):
+                chunks.append(buf); buf = ''
+            buf += ch
+        if buf:
+            chunks.append(buf)
+        outputs = []
+        for chunk in chunks:
+            with self.baidu_lock:
+                wait = max(0, self.baidu_start + 0.15 - time.monotonic())
+                if time.monotonic() + wait >= deadline:
+                    raise TranslationFailure('timeout', '百度排队超时。')
+                if wait:
+                    time.sleep(wait)
+                def operation(chunk=chunk):
+                    self.baidu_start = time.monotonic()
+                    salt = uuid.uuid4().hex
+                    sign = hashlib.md5((config['baidu_appid'] + chunk + salt + config['baidu_key']).encode()).hexdigest()
+                    raw = self._http('fanyi-api.baidu.com', '/api/trans/vip/translate', deadline,
+                                     urlencode({'q': chunk, 'from': 'auto', 'to': to_lang,
+                                                'appid': config['baidu_appid'], 'salt': salt, 'sign': sign}).encode())
+                    if raw.get('error_code') and str(raw['error_code']) != '52000':
+                        code = str(raw['error_code'])
+                        if not re.fullmatch(r'\d{1,8}', code):
+                            code = 'unknown'
+                        raise TranslationFailure('baidu_' + code, '百度翻译错误 [error_code=%s]。' % code)
+                    rows = raw.get('trans_result')
+                    if not isinstance(rows, list) or not rows:
+                        raise TranslationFailure('response', '百度翻译结果无法解析。')
+                    return '\n'.join(str(x.get('dst', '')).strip() for x in rows if str(x.get('dst', '')).strip())
+                outputs.append(self._record('baidu', '', len(chunk), config, operation))
+        return '\n'.join(outputs)
+
+    def _translate_plain_ali_general(self, text, target_lang, config, deadline):
+        chunks = list(split_source(text, 900))
+        batches, cur, cur_chars = [], [], 0
+        for chunk in chunks:
+            if cur and (len(cur) >= 50 or cur_chars + len(chunk) > 4500):
+                batches.append(cur); cur = []; cur_chars = 0
+            cur.append(chunk); cur_chars += len(chunk)
+        if cur:
+            batches.append(cur)
+        outputs = []
+        for batch in batches:
+            with self.ali_general_lock:
+                total_chars = sum(len(x) for x in batch)
+                def operation(batch=batch):
+                    return self._ali_batch_request(
+                        'translate_standard', 'general', batch, config['ali_ak'], config['ali_sk'],
+                        deadline, source_lang='auto', target_lang=target_lang)
+                outputs.extend(self._record('ali_general', '', total_chars, config, operation))
+        return ''.join(outputs)
+
+    def openai_translate(self, payload):
+        system_prompt, text = self._extract_openai_input(payload.get('messages'))
+        target_lang = self._detect_target_language(system_prompt, text)
+        config = self.config.snapshot()
+        candidates = []
+        if config['baidu_appid'] and config['baidu_key']:
+            candidates.append('baidu')
+        if config.get('ali_ak') and config.get('ali_sk'):
+            candidates.append('ali_general')
+        if not candidates:
+            raise TranslationFailure('unconfigured', '未配置百度或阿里通用版密钥。')
+        random.shuffle(candidates)
+        deadline = time.monotonic() + 30
+        last_error = None
+        for name in candidates:
+            try:
+                if name == 'baidu':
+                    translated = self._translate_plain_baidu(text, target_lang, config, deadline)
+                else:
+                    translated = self._translate_plain_ali_general(text, target_lang, config, deadline)
+                return {
+                    'provider': name,
+                    'model': payload.get('model') or name,
+                    'text': translated,
+                }
+            except TranslationFailure as error:
+                last_error = error
+        raise last_error
 
 
 class Archive:
@@ -801,6 +931,135 @@ class Translator:
             return {'ok': False, 'code': error.code, 'message': error.message}
 
     @staticmethod
+    def _extract_openai_input(messages):
+        if not isinstance(messages, list) or not messages:
+            raise ValueError('messages required')
+        system_parts, user_text = [], ''
+        for msg in messages:
+            if not isinstance(msg, dict):
+                continue
+            role = msg.get('role', '')
+            content = msg.get('content', '')
+            if isinstance(content, list):
+                content = ''.join(
+                    p.get('text', '') for p in content if isinstance(p, dict) and p.get('type') == 'text'
+                )
+            if not isinstance(content, str):
+                continue
+            if role == 'system':
+                system_parts.append(content)
+            elif role == 'user':
+                user_text = content
+        user_text = user_text.strip()
+        if not user_text:
+            raise ValueError('user message text required')
+        if len(user_text) > 50_000:
+            raise ValueError('text too long')
+        return '\n'.join(system_parts), user_text
+
+    @staticmethod
+    def _detect_target_language(system_prompt, text):
+        hint = system_prompt.lower()
+        if re.search(r'(?:into|to)\s+english|翻译[成为]英[文语]', hint):
+            return 'en'
+        if re.search(r'(?:into|to)\s+japanese|翻译[成为]日[文语]', hint):
+            return 'ja'
+        if re.search(r'(?:into|to)\s+korean|翻译[成为]韩[文语]', hint):
+            return 'ko'
+        if re.search(r'(?:into|to)\s+(?:simplified\s+|traditional\s+)?chinese|翻译[成为](?:简体|繁体)?中[文语]', hint):
+            return 'zh'
+        cjk = len(re.findall(r'[\u4e00-\u9fff]', text))
+        latin = len(re.findall(r'[A-Za-z]', text))
+        return 'en' if cjk > latin else 'zh'
+
+    def _translate_plain_baidu(self, text, target_lang, config, deadline):
+        to_lang = {'ja': 'jp', 'ko': 'kor'}.get(target_lang, target_lang)
+        chunks = []
+        buf = ''
+        for ch in text:
+            cand = buf + ch
+            if buf and (len(cand) > 1800 or len(cand.encode('utf-8')) > 5500):
+                chunks.append(buf); buf = ''
+            buf += ch
+        if buf:
+            chunks.append(buf)
+        outputs = []
+        for chunk in chunks:
+            with self.baidu_lock:
+                wait = max(0, self.baidu_start + 0.15 - time.monotonic())
+                if time.monotonic() + wait >= deadline:
+                    raise TranslationFailure('timeout', '百度排队超时。')
+                if wait:
+                    time.sleep(wait)
+                def operation(chunk=chunk):
+                    self.baidu_start = time.monotonic()
+                    salt = uuid.uuid4().hex
+                    sign = hashlib.md5((config['baidu_appid'] + chunk + salt + config['baidu_key']).encode()).hexdigest()
+                    raw = self._http('fanyi-api.baidu.com', '/api/trans/vip/translate', deadline,
+                                     urlencode({'q': chunk, 'from': 'auto', 'to': to_lang,
+                                                'appid': config['baidu_appid'], 'salt': salt, 'sign': sign}).encode())
+                    if raw.get('error_code') and str(raw['error_code']) != '52000':
+                        code = str(raw['error_code'])
+                        if not re.fullmatch(r'\d{1,8}', code):
+                            code = 'unknown'
+                        raise TranslationFailure('baidu_' + code, '百度翻译错误 [error_code=%s]。' % code)
+                    rows = raw.get('trans_result')
+                    if not isinstance(rows, list) or not rows:
+                        raise TranslationFailure('response', '百度翻译结果无法解析。')
+                    return '\n'.join(str(x.get('dst', '')).strip() for x in rows if str(x.get('dst', '')).strip())
+                outputs.append(self._record('baidu', '', len(chunk), config, operation))
+        return '\n'.join(outputs)
+
+    def _translate_plain_ali_general(self, text, target_lang, config, deadline):
+        chunks = list(split_source(text, 900))
+        batches, cur, cur_chars = [], [], 0
+        for chunk in chunks:
+            if cur and (len(cur) >= 50 or cur_chars + len(chunk) > 4500):
+                batches.append(cur); cur = []; cur_chars = 0
+            cur.append(chunk); cur_chars += len(chunk)
+        if cur:
+            batches.append(cur)
+        outputs = []
+        for batch in batches:
+            with self.ali_general_lock:
+                total_chars = sum(len(x) for x in batch)
+                def operation(batch=batch):
+                    return self._ali_batch_request(
+                        'translate_standard', 'general', batch, config['ali_ak'], config['ali_sk'],
+                        deadline, source_lang='auto', target_lang=target_lang)
+                outputs.extend(self._record('ali_general', '', total_chars, config, operation))
+        return ''.join(outputs)
+
+    def openai_translate(self, payload):
+        system_prompt, text = self._extract_openai_input(payload.get('messages'))
+        target_lang = self._detect_target_language(system_prompt, text)
+        config = self.config.snapshot()
+        candidates = []
+        if config['baidu_appid'] and config['baidu_key']:
+            candidates.append('baidu')
+        if config.get('ali_ak') and config.get('ali_sk'):
+            candidates.append('ali_general')
+        if not candidates:
+            raise TranslationFailure('unconfigured', '未配置百度或阿里通用版密钥。')
+        random.shuffle(candidates)
+        deadline = time.monotonic() + 30
+        last_error = None
+        for name in candidates:
+            try:
+                if name == 'baidu':
+                    translated = self._translate_plain_baidu(text, target_lang, config, deadline)
+                else:
+                    translated = self._translate_plain_ali_general(text, target_lang, config, deadline)
+                return {
+                    'provider': name,
+                    'model': payload.get('model') or name,
+                    'text': translated,
+                }
+            except TranslationFailure as error:
+                last_error = error
+        raise last_error
+
+    @staticmethod
     def _volc_sign(ak, sk, body_bytes, host='translate.volcengineapi.com', region='cn-north-1',
                    service='translate', action='TranslateText', version='2020-06-01'):
         x_date = dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
@@ -890,6 +1149,135 @@ class Translator:
             return {'ok': False, 'code': error.code, 'message': error.message}
 
     @staticmethod
+    def _extract_openai_input(messages):
+        if not isinstance(messages, list) or not messages:
+            raise ValueError('messages required')
+        system_parts, user_text = [], ''
+        for msg in messages:
+            if not isinstance(msg, dict):
+                continue
+            role = msg.get('role', '')
+            content = msg.get('content', '')
+            if isinstance(content, list):
+                content = ''.join(
+                    p.get('text', '') for p in content if isinstance(p, dict) and p.get('type') == 'text'
+                )
+            if not isinstance(content, str):
+                continue
+            if role == 'system':
+                system_parts.append(content)
+            elif role == 'user':
+                user_text = content
+        user_text = user_text.strip()
+        if not user_text:
+            raise ValueError('user message text required')
+        if len(user_text) > 50_000:
+            raise ValueError('text too long')
+        return '\n'.join(system_parts), user_text
+
+    @staticmethod
+    def _detect_target_language(system_prompt, text):
+        hint = system_prompt.lower()
+        if re.search(r'(?:into|to)\s+english|翻译[成为]英[文语]', hint):
+            return 'en'
+        if re.search(r'(?:into|to)\s+japanese|翻译[成为]日[文语]', hint):
+            return 'ja'
+        if re.search(r'(?:into|to)\s+korean|翻译[成为]韩[文语]', hint):
+            return 'ko'
+        if re.search(r'(?:into|to)\s+(?:simplified\s+|traditional\s+)?chinese|翻译[成为](?:简体|繁体)?中[文语]', hint):
+            return 'zh'
+        cjk = len(re.findall(r'[\u4e00-\u9fff]', text))
+        latin = len(re.findall(r'[A-Za-z]', text))
+        return 'en' if cjk > latin else 'zh'
+
+    def _translate_plain_baidu(self, text, target_lang, config, deadline):
+        to_lang = {'ja': 'jp', 'ko': 'kor'}.get(target_lang, target_lang)
+        chunks = []
+        buf = ''
+        for ch in text:
+            cand = buf + ch
+            if buf and (len(cand) > 1800 or len(cand.encode('utf-8')) > 5500):
+                chunks.append(buf); buf = ''
+            buf += ch
+        if buf:
+            chunks.append(buf)
+        outputs = []
+        for chunk in chunks:
+            with self.baidu_lock:
+                wait = max(0, self.baidu_start + 0.15 - time.monotonic())
+                if time.monotonic() + wait >= deadline:
+                    raise TranslationFailure('timeout', '百度排队超时。')
+                if wait:
+                    time.sleep(wait)
+                def operation(chunk=chunk):
+                    self.baidu_start = time.monotonic()
+                    salt = uuid.uuid4().hex
+                    sign = hashlib.md5((config['baidu_appid'] + chunk + salt + config['baidu_key']).encode()).hexdigest()
+                    raw = self._http('fanyi-api.baidu.com', '/api/trans/vip/translate', deadline,
+                                     urlencode({'q': chunk, 'from': 'auto', 'to': to_lang,
+                                                'appid': config['baidu_appid'], 'salt': salt, 'sign': sign}).encode())
+                    if raw.get('error_code') and str(raw['error_code']) != '52000':
+                        code = str(raw['error_code'])
+                        if not re.fullmatch(r'\d{1,8}', code):
+                            code = 'unknown'
+                        raise TranslationFailure('baidu_' + code, '百度翻译错误 [error_code=%s]。' % code)
+                    rows = raw.get('trans_result')
+                    if not isinstance(rows, list) or not rows:
+                        raise TranslationFailure('response', '百度翻译结果无法解析。')
+                    return '\n'.join(str(x.get('dst', '')).strip() for x in rows if str(x.get('dst', '')).strip())
+                outputs.append(self._record('baidu', '', len(chunk), config, operation))
+        return '\n'.join(outputs)
+
+    def _translate_plain_ali_general(self, text, target_lang, config, deadline):
+        chunks = list(split_source(text, 900))
+        batches, cur, cur_chars = [], [], 0
+        for chunk in chunks:
+            if cur and (len(cur) >= 50 or cur_chars + len(chunk) > 4500):
+                batches.append(cur); cur = []; cur_chars = 0
+            cur.append(chunk); cur_chars += len(chunk)
+        if cur:
+            batches.append(cur)
+        outputs = []
+        for batch in batches:
+            with self.ali_general_lock:
+                total_chars = sum(len(x) for x in batch)
+                def operation(batch=batch):
+                    return self._ali_batch_request(
+                        'translate_standard', 'general', batch, config['ali_ak'], config['ali_sk'],
+                        deadline, source_lang='auto', target_lang=target_lang)
+                outputs.extend(self._record('ali_general', '', total_chars, config, operation))
+        return ''.join(outputs)
+
+    def openai_translate(self, payload):
+        system_prompt, text = self._extract_openai_input(payload.get('messages'))
+        target_lang = self._detect_target_language(system_prompt, text)
+        config = self.config.snapshot()
+        candidates = []
+        if config['baidu_appid'] and config['baidu_key']:
+            candidates.append('baidu')
+        if config.get('ali_ak') and config.get('ali_sk'):
+            candidates.append('ali_general')
+        if not candidates:
+            raise TranslationFailure('unconfigured', '未配置百度或阿里通用版密钥。')
+        random.shuffle(candidates)
+        deadline = time.monotonic() + 30
+        last_error = None
+        for name in candidates:
+            try:
+                if name == 'baidu':
+                    translated = self._translate_plain_baidu(text, target_lang, config, deadline)
+                else:
+                    translated = self._translate_plain_ali_general(text, target_lang, config, deadline)
+                return {
+                    'provider': name,
+                    'model': payload.get('model') or name,
+                    'text': translated,
+                }
+            except TranslationFailure as error:
+                last_error = error
+        raise last_error
+
+    @staticmethod
     def _ali_sign(ak, sk, extra_params):
         params = {
             'Format': 'JSON',
@@ -908,15 +1296,15 @@ class Translator:
         params['Signature'] = sig
         return urlencode(params).encode('utf-8')
 
-    def _ali_batch_request(self, api_type, scene, texts, ak, sk, deadline):
+    def _ali_batch_request(self, api_type, scene, texts, ak, sk, deadline, source_lang='en', target_lang='zh'):
         source_map = {str(i): t for i, t in enumerate(texts)}
         body = self._ali_sign(ak, sk, {
             'Action': 'GetBatchTranslate',
             'ApiType': api_type,
             'FormatType': 'text',
             'Scene': scene,
-            'SourceLanguage': 'en',
-            'TargetLanguage': 'zh',
+            'SourceLanguage': source_lang,
+            'TargetLanguage': target_lang,
             'SourceText': json.dumps(source_map, ensure_ascii=False, separators=(',', ':')),
         })
         raw = self._http('mt.cn-hangzhou.aliyuncs.com', '/', deadline, body=body,
@@ -978,6 +1366,135 @@ class Translator:
             return {'ok': True, 'message': '阿里测试成功：通用版(Hello→%s) / 专业版(Hello→%s)' % (gen_res, pro_res)}
         except TranslationFailure as error:
             return {'ok': False, 'code': error.code, 'message': error.message}
+
+    @staticmethod
+    def _extract_openai_input(messages):
+        if not isinstance(messages, list) or not messages:
+            raise ValueError('messages required')
+        system_parts, user_text = [], ''
+        for msg in messages:
+            if not isinstance(msg, dict):
+                continue
+            role = msg.get('role', '')
+            content = msg.get('content', '')
+            if isinstance(content, list):
+                content = ''.join(
+                    p.get('text', '') for p in content if isinstance(p, dict) and p.get('type') == 'text'
+                )
+            if not isinstance(content, str):
+                continue
+            if role == 'system':
+                system_parts.append(content)
+            elif role == 'user':
+                user_text = content
+        user_text = user_text.strip()
+        if not user_text:
+            raise ValueError('user message text required')
+        if len(user_text) > 50_000:
+            raise ValueError('text too long')
+        return '\n'.join(system_parts), user_text
+
+    @staticmethod
+    def _detect_target_language(system_prompt, text):
+        hint = system_prompt.lower()
+        if re.search(r'(?:into|to)\s+english|翻译[成为]英[文语]', hint):
+            return 'en'
+        if re.search(r'(?:into|to)\s+japanese|翻译[成为]日[文语]', hint):
+            return 'ja'
+        if re.search(r'(?:into|to)\s+korean|翻译[成为]韩[文语]', hint):
+            return 'ko'
+        if re.search(r'(?:into|to)\s+(?:simplified\s+|traditional\s+)?chinese|翻译[成为](?:简体|繁体)?中[文语]', hint):
+            return 'zh'
+        cjk = len(re.findall(r'[\u4e00-\u9fff]', text))
+        latin = len(re.findall(r'[A-Za-z]', text))
+        return 'en' if cjk > latin else 'zh'
+
+    def _translate_plain_baidu(self, text, target_lang, config, deadline):
+        to_lang = {'ja': 'jp', 'ko': 'kor'}.get(target_lang, target_lang)
+        chunks = []
+        buf = ''
+        for ch in text:
+            cand = buf + ch
+            if buf and (len(cand) > 1800 or len(cand.encode('utf-8')) > 5500):
+                chunks.append(buf); buf = ''
+            buf += ch
+        if buf:
+            chunks.append(buf)
+        outputs = []
+        for chunk in chunks:
+            with self.baidu_lock:
+                wait = max(0, self.baidu_start + 0.15 - time.monotonic())
+                if time.monotonic() + wait >= deadline:
+                    raise TranslationFailure('timeout', '百度排队超时。')
+                if wait:
+                    time.sleep(wait)
+                def operation(chunk=chunk):
+                    self.baidu_start = time.monotonic()
+                    salt = uuid.uuid4().hex
+                    sign = hashlib.md5((config['baidu_appid'] + chunk + salt + config['baidu_key']).encode()).hexdigest()
+                    raw = self._http('fanyi-api.baidu.com', '/api/trans/vip/translate', deadline,
+                                     urlencode({'q': chunk, 'from': 'auto', 'to': to_lang,
+                                                'appid': config['baidu_appid'], 'salt': salt, 'sign': sign}).encode())
+                    if raw.get('error_code') and str(raw['error_code']) != '52000':
+                        code = str(raw['error_code'])
+                        if not re.fullmatch(r'\d{1,8}', code):
+                            code = 'unknown'
+                        raise TranslationFailure('baidu_' + code, '百度翻译错误 [error_code=%s]。' % code)
+                    rows = raw.get('trans_result')
+                    if not isinstance(rows, list) or not rows:
+                        raise TranslationFailure('response', '百度翻译结果无法解析。')
+                    return '\n'.join(str(x.get('dst', '')).strip() for x in rows if str(x.get('dst', '')).strip())
+                outputs.append(self._record('baidu', '', len(chunk), config, operation))
+        return '\n'.join(outputs)
+
+    def _translate_plain_ali_general(self, text, target_lang, config, deadline):
+        chunks = list(split_source(text, 900))
+        batches, cur, cur_chars = [], [], 0
+        for chunk in chunks:
+            if cur and (len(cur) >= 50 or cur_chars + len(chunk) > 4500):
+                batches.append(cur); cur = []; cur_chars = 0
+            cur.append(chunk); cur_chars += len(chunk)
+        if cur:
+            batches.append(cur)
+        outputs = []
+        for batch in batches:
+            with self.ali_general_lock:
+                total_chars = sum(len(x) for x in batch)
+                def operation(batch=batch):
+                    return self._ali_batch_request(
+                        'translate_standard', 'general', batch, config['ali_ak'], config['ali_sk'],
+                        deadline, source_lang='auto', target_lang=target_lang)
+                outputs.extend(self._record('ali_general', '', total_chars, config, operation))
+        return ''.join(outputs)
+
+    def openai_translate(self, payload):
+        system_prompt, text = self._extract_openai_input(payload.get('messages'))
+        target_lang = self._detect_target_language(system_prompt, text)
+        config = self.config.snapshot()
+        candidates = []
+        if config['baidu_appid'] and config['baidu_key']:
+            candidates.append('baidu')
+        if config.get('ali_ak') and config.get('ali_sk'):
+            candidates.append('ali_general')
+        if not candidates:
+            raise TranslationFailure('unconfigured', '未配置百度或阿里通用版密钥。')
+        random.shuffle(candidates)
+        deadline = time.monotonic() + 30
+        last_error = None
+        for name in candidates:
+            try:
+                if name == 'baidu':
+                    translated = self._translate_plain_baidu(text, target_lang, config, deadline)
+                else:
+                    translated = self._translate_plain_ali_general(text, target_lang, config, deadline)
+                return {
+                    'provider': name,
+                    'model': payload.get('model') or name,
+                    'text': translated,
+                }
+            except TranslationFailure as error:
+                last_error = error
+        raise last_error
 
     def _run_engine(self, name, segments, key, config, deadline, warn_unconfigured=False):
         if not segments or time.monotonic() >= deadline:

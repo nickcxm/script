@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
@@ -212,6 +214,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send(200, self.server.ledger.stats(query.get('month', [month_now()])[0], offset))
             except ValueError as error:
                 self.send(400, {'error': str(error)})
+        elif url.path == '/v1/models':
+            self.send(200, {'object': 'list', 'data': [{'id': 'translate-mini', 'object': 'model', 'owned_by': 'mini'}]})
         elif url.path in ('/', '/app.js', '/style.css'):
             filename, kind = {'/': ('index.html', 'text/html'), '/app.js': ('app.js', 'text/javascript'),
                               '/style.css': ('style.css', 'text/css')}[url.path]
@@ -224,15 +228,41 @@ class Handler(BaseHTTPRequestHandler):
         origin = self.headers.get('Origin')
         if origin and origin != 'http://' + self.headers.get('Host', ''):
             return self.send(403, {'error': 'Cross-origin request denied'})
-        if self.headers.get('Content-Type', '').split(';')[0] != 'application/json':
+        if self.headers.get('Content-Type', '').split(';')[0].strip().lower() != 'application/json':
             return self.send(415, {'error': 'JSON required'})
         try:
             length = int(self.headers.get('Content-Length', '0'))
-            if not 0 < length <= (1_048_576 if self.path == '/api/translate' else 2048):
+            large_paths = ('/api/translate', '/v1/chat/completions', '/chat/completions')
+            if not 0 < length <= (1_048_576 if self.path in large_paths else 2048):
                 raise ValueError('Invalid content length')
             data = json.loads(self.rfile.read(length))
             if not isinstance(data, dict):
                 raise ValueError('JSON object required')
+            if self.path in ('/v1/chat/completions', '/chat/completions'):
+                res = self.server.translator.openai_translate(data)
+                chat_id = 'chatcmpl-' + uuid.uuid4().hex[:24]
+                created = int(time.time())
+                if data.get('stream'):
+                    chunks = (
+                        'data: ' + json.dumps({
+                            'id': chat_id, 'object': 'chat.completion.chunk', 'created': created,
+                            'model': res['model'],
+                            'choices': [{'index': 0, 'delta': {'role': 'assistant', 'content': res['text']}, 'finish_reason': None}],
+                        }, ensure_ascii=False) + '\n\n'
+                        + 'data: ' + json.dumps({
+                            'id': chat_id, 'object': 'chat.completion.chunk', 'created': created,
+                            'model': res['model'],
+                            'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}],
+                        }, ensure_ascii=False) + '\n\n'
+                        + 'data: [DONE]\n\n'
+                    ).encode('utf-8')
+                    return self.send(200, chunks, 'text/event-stream; charset=utf-8')
+                return self.send(200, {
+                    'id': chat_id, 'object': 'chat.completion', 'created': created, 'model': res['model'],
+                    'provider': res['provider'],
+                    'choices': [{'index': 0, 'message': {'role': 'assistant', 'content': res['text']}, 'finish_reason': 'stop'}],
+                    'usage': {'prompt_tokens': 0, 'completion_tokens': 0, 'total_tokens': 0},
+                })
             if self.path == '/api/translate':
                 result = self.server.translator.translate(data)
             elif self.path == '/api/config':
