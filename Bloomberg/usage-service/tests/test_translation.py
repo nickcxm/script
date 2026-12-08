@@ -12,7 +12,7 @@ from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from server import Ledger, month_now
-from translation import Config, Translator, TranslationFailure, align, make_batches, validate_article
+from translation import Config, Translator, TranslationFailure, align, make_batches, split_three_ways, validate_article
 
 
 def article(identity='TESTSTORY12345', text='The market rose today.'):
@@ -43,6 +43,7 @@ class TranslationTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.ledger = Ledger(Path(self.tmp.name) / 'usage.sqlite3')
         self.config = Config(Path(self.tmp.name) / 'config.json')
+        self.config.update({'provider': 'apple'})
         self.apple = FakeApple()
         self.engine = Translator(self.ledger, self.config, self.apple)
         self.http_calls = []
@@ -106,7 +107,7 @@ class TranslationTest(unittest.TestCase):
         self.config.update({'provider': 'baidu', 'baidu_appid': '12345678', 'baidu_key': 'PRIVATE_TEST_KEY'})
         result = self.engine.translate(article())
         self.assertEqual(result['providers'], ['google'])
-        self.assertIn('100 万', ' '.join(result['warnings']))
+        self.assertIn('90 万', ' '.join(result['warnings']))
         self.assertNotIn('fanyi-api.baidu.com', self.http_calls)
         stats = self.ledger.stats(month_now())
         self.assertEqual(stats['quotas'][0]['remaining'], 0)
@@ -208,6 +209,55 @@ class TranslationTest(unittest.TestCase):
         with self.assertRaises(ValueError): validate_article(payload)
         payload = article(); payload['article']['url'] = 'http://localhost/admin'
         with self.assertRaises(ValueError): validate_article(payload)
+
+    def test_parallel_default_splits_three_ways_and_merges(self):
+        fresh_config = Config(Path(self.tmp.name) / 'fresh_config.json')
+        self.assertEqual(fresh_config.snapshot()['provider'], 'parallel')
+        fresh_config.update({'baidu_appid': '12345678', 'baidu_key': 'PRIVATE_TEST_KEY'})
+        with self.ledger.connect() as db:
+            db.execute('INSERT INTO quotas VALUES (?,?,0,0)', (month_now(), '12345678'))
+        engine = Translator(self.ledger, fresh_config, self.apple)
+        def fake_http(host, path, deadline, body=None):
+            if host == 'translate.googleapis.com':
+                query = parse_qs(urlsplit(path).query)['q'][0]
+                return [[[f'【{number}】谷歌译文{number}。', 'original'] for number in re.findall('【(\\d+)】', query)]]
+            if host == 'fanyi-api.baidu.com':
+                q = parse_qs(body.decode())['q'][0]
+                return {'trans_result': [{'src': f'【{number}】src', 'dst': f'【{number}】百度译文{number}。'} for number in re.findall('【(\\d+)】', q)]}
+            raise AssertionError(host)
+        engine._http = fake_http
+        try:
+            payload = {
+                'article': {'id': 'PARALLEL12345', 'title': 'Title A',
+                            'url': 'https://www.bloomberg.com/news/articles/2026-10-25/parallel', 'updatedAt': '1'},
+                'paragraphs': [{'id': i, 'text': f'Paragraph {i} content.'} for i in range(1, 6)],
+            }
+            result = engine.translate(payload)
+            self.assertTrue(result['complete'])
+            self.assertEqual(result['providers'], ['apple', 'baidu', 'google'])
+            self.assertEqual([x['ids'] for x in result['translations']], [[0], [1], [2], [3], [4], [5]])
+        finally:
+            engine.google_pool.shutdown(wait=True)
+
+    def test_parallel_baidu_quota_exhausted_uses_google(self):
+        self.config.update({'provider': 'parallel', 'baidu_appid': '12345678', 'baidu_key': 'PRIVATE_TEST_KEY'})
+        # Current month starts exhausted at 900,000, so Baidu must be skipped/blocked and replaced by Google.
+        result = self.engine.translate(article())
+        self.assertTrue(result['complete'])
+        self.assertEqual(result['providers'], ['apple', 'google'])
+        self.assertNotIn('fanyi-api.baidu.com', self.http_calls)
+
+    def test_parallel_apple_unavailable_falls_back_to_google(self):
+        self.config.update({'provider': 'parallel'})
+        self.apple.available = False
+        result = self.engine.translate(article())
+        self.assertTrue(result['complete'])
+        self.assertEqual(result['providers'], ['google'])
+
+    def test_split_three_ways_balances_by_characters(self):
+        segs = [{'id': i, 'text': 'x' * w} for i, w in enumerate([100, 100, 100, 100, 100, 100])]
+        a, b, c = split_three_ways(segs)
+        self.assertEqual(([x['id'] for x in a], [x['id'] for x in b], [x['id'] for x in c]), ([0, 1], [2, 3], [4, 5]))
 
 
 if __name__ == '__main__': unittest.main()

@@ -93,12 +93,26 @@ def make_batches(segments, limit, byte_limit=1_000_000):
     return batches
 
 
+def split_three_ways(segments):
+    """Split segments into 3 balanced contiguous slices for Apple, Baidu and Google."""
+    n = len(segments)
+    if n <= 3:
+        return [segments[0:1], segments[1:2], segments[2:3]]
+    prefix = [0]
+    for item in segments:
+        prefix.append(prefix[-1] + len(item['text']))
+    total = prefix[-1]
+    cut1 = min(range(1, n - 1), key=lambda i: abs(prefix[i] - total / 3))
+    cut2 = min(range(cut1 + 1, n), key=lambda i: abs(prefix[i] - 2 * total / 3))
+    return [segments[:cut1], segments[cut1:cut2], segments[cut2:]]
+
+
 class Config:
     def __init__(self, path):
         self.path = Path(path)
         self.lock = threading.RLock()
         self.value = {
-            'provider': 'apple',
+            'provider': 'parallel',
             'baidu_appid': '',
             'baidu_key': '',
             'stock_ingest_url': '',
@@ -136,7 +150,7 @@ class Config:
             raise ValueError('Unexpected configuration fields')
         with self.lock:
             new = dict(self.value)
-            if data.get('provider', new['provider']) not in ('apple', 'baidu', 'google'):
+            if data.get('provider', new['provider']) not in ('parallel', 'apple', 'baidu', 'google'):
                 raise ValueError('Invalid provider')
             new['provider'] = data.get('provider', new['provider'])
             if 'baidu_appid' in data:
@@ -567,7 +581,7 @@ class Translator:
         with self.ledger.connect() as db:
             db.execute('UPDATE calls SET article_key=? WHERE id=?', (key, call_id))
         if not ticket['allowed']:
-            raise TranslationFailure('monthly_quota', '百度本月 100 万字符预算已用完。')
+            raise TranslationFailure('monthly_quota', '百度本月 90 万字符预算已用完。')
         start = time.monotonic()
         try:
             result = operation()
@@ -656,68 +670,106 @@ class Translator:
                 return align('\n'.join(x['dst'] for x in rows), expected)
             return self._record('baidu', key, len(query), config, operation)
 
+    def _run_engine(self, name, segments, key, config, deadline, warn_unconfigured_baidu=False):
+        if not segments or time.monotonic() >= deadline:
+            return [], set(), []
+        if name == 'baidu' and not (config['baidu_appid'] and config['baidu_key']):
+            return [], set(), (['未配置百度 APP ID 或密钥。'] if warn_unconfigured_baidu else [])
+        stage_pieces, warnings = [], []
+        stage_expected, stage_done = Counter(), Counter()
+        def accepted(batch, result):
+            translated_ids = {number for piece in result if piece['text'].strip() for number in piece['ids']}
+            stage_done.update(x['id'] for x in batch if x['id'] in translated_ids)
+            stage_pieces.extend(dict(x, provider=name) for x in result)
+        try:
+            if name == 'apple':
+                # A status probe doesn't translate or occupy character budgets.
+                if not self.apple.status().get('ok'):
+                    raise TranslationFailure('apple_unavailable', 'Apple 英中语言包或翻译程序尚未就绪。')
+                batches = make_batches(segments, 5800, 20_000)
+                stage_expected.update(x['id'] for batch in batches for x in batch)
+                for batch in batches:
+                    def operation(batch=batch):
+                        data = {'op': 'translate', 'segments': [{'id': str(i), 'text': x['text']} for i, x in enumerate(batch)]}
+                        output = self.apple.request(data, min(15, max(0.01, deadline - time.monotonic())))
+                        translated = {x['id']: x['text'] for x in output['translations']}
+                        if set(translated) != {str(i) for i in range(len(batch))} or not all(isinstance(x, str) and x.strip() for x in translated.values()):
+                            raise TranslationFailure('response', 'Apple 翻译段落无法匹配。')
+                        return [{'ids': [x['id']], 'text': translated[str(i)]} for i, x in enumerate(batch)]
+                    result = self._record('apple', key, sum(len(x['text']) for x in batch), config, operation)
+                    accepted(batch, result)
+            elif name == 'baidu':
+                batches = make_batches(segments, 2000, 5800)
+                stage_expected.update(x['id'] for batch in batches for x in batch)
+                for batch in batches:
+                    result = self._baidu(batch, key, config, deadline)
+                    accepted(batch, result)
+            else:
+                batches = make_batches(segments, 1200)
+                stage_expected.update(x['id'] for batch in batches for x in batch)
+                futures = [self.google_pool.submit(self._google, batch, key, config, deadline) for batch in batches[:48]]
+                if len(batches) > 48:
+                    warnings.append('文章过长，部分内容超过本次翻译批次数量限制。')
+                for batch, future in zip(batches, futures):
+                    try:
+                        result = future.result()
+                        accepted(batch, result)
+                    except TranslationFailure as error:
+                        warnings.append(error.message)
+        except TranslationFailure as error:
+            warnings.append(error.message)
+        # A split paragraph is usable only after all its fragments succeed.
+        # Otherwise retry its complete source via the next provider.
+        valid = [piece for piece in stage_pieces if all(stage_done[i] == stage_expected[i] for i in piece['ids'])]
+        covered = {i for piece in valid for i in piece['ids']}
+        return valid, covered, warnings
+
+    def _run_baidu_or_google(self, segments, key, config, deadline):
+        if not segments or time.monotonic() >= deadline:
+            return [], set(), []
+        pieces, covered, warnings = self._run_engine('baidu', segments, key, config, deadline)
+        missing = [x for x in segments if x['id'] not in covered]
+        if missing and time.monotonic() < deadline:
+            fb_pieces, fb_covered, fb_warnings = self._run_engine('google', missing, key, config, deadline)
+            pieces.extend(fb_pieces)
+            covered |= fb_covered
+            warnings.extend(fb_warnings)
+        return pieces, covered, warnings
+
     def _translate(self, key, source, config, deadline):
         all_segments = [{'id': 0, 'text': source['article']['title']}] + source['paragraphs']
         remaining = list(all_segments)
         pieces, warnings = [], []
         provider = config['provider']
-        chain = {'apple': ['apple', 'baidu', 'google'], 'baidu': ['baidu', 'google'], 'google': ['google']}[provider]
-        for name in chain:
-            if not remaining or time.monotonic() >= deadline:
-                break
-            if name == 'baidu' and not (config['baidu_appid'] and config['baidu_key']):
-                if provider == 'baidu':
-                    warnings.append('未配置百度 APP ID 或密钥。')
-                continue
-            stage_start = len(pieces)
-            stage_expected, stage_done = Counter(), Counter()
-            def accepted(batch, result):
-                translated_ids = {number for piece in result if piece['text'].strip() for number in piece['ids']}
-                stage_done.update(x['id'] for x in batch if x['id'] in translated_ids)
-                pieces.extend(dict(x, provider=name) for x in result)
-            try:
-                if name == 'apple':
-                    # A status probe doesn't translate or occupy character budgets.
-                    if not self.apple.status().get('ok'):
-                        raise TranslationFailure('apple_unavailable', 'Apple 英中语言包或翻译程序尚未就绪。')
-                    batches = make_batches(remaining, 5800, 20_000)
-                    stage_expected.update(x['id'] for batch in batches for x in batch)
-                    for batch in batches:
-                        def operation(batch=batch):
-                            data = {'op': 'translate', 'segments': [{'id': str(i), 'text': x['text']} for i, x in enumerate(batch)]}
-                            output = self.apple.request(data, min(15, max(0.01, deadline - time.monotonic())))
-                            translated = {x['id']: x['text'] for x in output['translations']}
-                            if set(translated) != {str(i) for i in range(len(batch))} or not all(isinstance(x, str) and x.strip() for x in translated.values()):
-                                raise TranslationFailure('response', 'Apple 翻译段落无法匹配。')
-                            return [{'ids': [x['id']], 'text': translated[str(i)]} for i, x in enumerate(batch)]
-                        result = self._record('apple', key, sum(len(x['text']) for x in batch), config, operation)
-                        accepted(batch, result)
-                elif name == 'baidu':
-                    batches = make_batches(remaining, 2000, 5800)
-                    stage_expected.update(x['id'] for batch in batches for x in batch)
-                    for batch in batches:
-                        result = self._baidu(batch, key, config, deadline)
-                        accepted(batch, result)
-                else:
-                    batches = make_batches(remaining, 1200)
-                    stage_expected.update(x['id'] for batch in batches for x in batch)
-                    futures = [self.google_pool.submit(self._google, batch, key, config, deadline) for batch in batches[:48]]
-                    if len(batches) > 48:
-                        warnings.append('文章过长，部分内容超过本次翻译批次数量限制。')
-                    for batch, future in zip(batches, futures):
-                        try:
-                            result = future.result()
-                            accepted(batch, result)
-                        except TranslationFailure as error:
-                            warnings.append(error.message)
-            except TranslationFailure as error:
-                warnings.append(error.message)
-            # A split paragraph is usable only after all its fragments succeed.
-            # Otherwise retry its complete source via the next provider.
-            pieces[stage_start:] = [piece for piece in pieces[stage_start:]
-                                    if all(stage_done[i] == stage_expected[i] for i in piece['ids'])]
+        if provider == 'parallel':
+            apple_segs, baidu_segs, google_segs = split_three_ways(all_segments)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+                f_apple = pool.submit(self._run_engine, 'apple', apple_segs, key, config, deadline)
+                f_baidu = pool.submit(self._run_baidu_or_google, baidu_segs, key, config, deadline)
+                f_google = pool.submit(self._run_engine, 'google', google_segs, key, config, deadline)
+                for future in (f_apple, f_baidu, f_google):
+                    part_pieces, _, part_warnings = future.result()
+                    pieces.extend(part_pieces)
+                    warnings.extend(part_warnings)
             covered = {i for piece in pieces for i in piece['ids']}
-            remaining = [x for x in remaining if x['id'] not in covered]
+            remaining = [x for x in all_segments if x['id'] not in covered]
+            if remaining and time.monotonic() < deadline:
+                fb_pieces, fb_covered, fb_warnings = self._run_engine('google', remaining, key, config, deadline)
+                pieces.extend(fb_pieces)
+                warnings.extend(fb_warnings)
+                covered |= fb_covered
+                remaining = [x for x in all_segments if x['id'] not in covered]
+            pieces = [piece for _, piece in sorted(enumerate(pieces), key=lambda item: (min(item[1]['ids']), item[0]))]
+        else:
+            chain = {'apple': ['apple', 'baidu', 'google'], 'baidu': ['baidu', 'google'], 'google': ['google']}[provider]
+            for name in chain:
+                if not remaining or time.monotonic() >= deadline:
+                    break
+                stage_pieces, covered, stage_warnings = self._run_engine(
+                    name, remaining, key, config, deadline, warn_unconfigured_baidu=(provider == 'baidu'))
+                pieces.extend(stage_pieces)
+                warnings.extend(stage_warnings)
+                remaining = [x for x in remaining if x['id'] not in covered]
         # Rejoin fragments of a long paragraph without duplicating it in the App.
         merged = {}
         for piece in pieces:

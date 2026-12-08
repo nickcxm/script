@@ -12,7 +12,7 @@ from urllib.parse import parse_qs, urlsplit
 from translation import Config, Translator, TranslationFailure
 
 ROOT = Path(__file__).resolve().parent
-LIMIT = 1_000_000
+LIMIT = 900_000
 TZ = dt.timezone(dt.timedelta(hours=8))
 
 

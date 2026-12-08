@@ -8,7 +8,7 @@ const duration = (value) =>
       ? (value / 1000).toFixed(2) + " s"
       : Math.round(value) + " ms";
 const provider = (name) =>
-  ({ apple: "Apple 本机", baidu: "百度", google: "Google", mixed: "混合" })[
+  ({ parallel: "三路并发", apple: "Apple 本机", baidu: "百度", google: "Google", mixed: "混合" })[
     name
   ] || name;
 const states = {

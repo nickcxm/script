@@ -16,6 +16,7 @@ class StockIngestQueueTest(unittest.TestCase):
         self.ledger = Ledger(Path(self.tmp.name) / 'usage.sqlite3')
         self.config = Config(Path(self.tmp.name) / 'config.json')
         self.config.update({
+            'provider': 'apple',
             'stock_ingest_url': 'http://127.0.0.1:8888/api/articles/ingest',
             'stock_ingest_token': 'secret-ingest-token',
         })

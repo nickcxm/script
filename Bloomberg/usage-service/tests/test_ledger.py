@@ -31,18 +31,18 @@ class LedgerTest(unittest.TestCase):
     def test_current_month_starts_exhausted(self):
         self.assertFalse(self.ledger.reserve(self.request(1))['allowed'])
         stats = self.ledger.stats(server.month_now())
-        self.assertEqual(stats['quotas'][0]['opening'], 1000000)
+        self.assertEqual(stats['quotas'][0]['opening'], 900000)
         self.assertEqual(stats['quotas'][0]['remaining'], 0)
         self.assertEqual(stats['monthly'][0]['characters'], 0)
         self.assertEqual(stats['monthly'][0]['blocked'], 1)
 
     def test_concurrent_requests_cannot_exceed_limit(self):
-        self.open_quota(999000)
+        self.open_quota(899000)
         with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
             results = list(pool.map(lambda i: self.ledger.reserve(self.request(i)), range(24)))
         self.assertEqual(sum(r['allowed'] for r in results), 1)
         quota = self.ledger.stats(server.month_now())['quotas'][0]
-        self.assertEqual(quota['used'], 1000000)
+        self.assertEqual(quota['used'], 900000)
 
     def test_idempotency_persistence_and_completion_does_not_release(self):
         self.open_quota()
@@ -65,7 +65,7 @@ class LedgerTest(unittest.TestCase):
             self.assertTrue(self.ledger.reserve(self.request(3, appid='98765432'))['allowed'])
             stats = self.ledger.stats('2099-01')
             self.assertEqual(len(stats['quotas']), 2)
-            self.assertTrue(all(q['remaining'] == 999000 for q in stats['quotas']))
+            self.assertTrue(all(q['remaining'] == 899000 for q in stats['quotas']))
         self.assertEqual(self.ledger.stats(server.month_now())['quotas'][0]['remaining'], 0)
 
     def test_google_no_quota_and_provider_totals(self):

@@ -18,7 +18,9 @@ class HTTPTest(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory()
         self.ledger=Ledger(Path(self.tmp.name)/'usage.sqlite3')
-        self.translator=Translator(self.ledger,Config(Path(self.tmp.name)/'config.json'),FakeApple())
+        config=Config(Path(self.tmp.name)/'config.json')
+        config.update({'provider':'apple'})
+        self.translator=Translator(self.ledger,config,FakeApple())
         self.server=ThreadingHTTPServer(('127.0.0.1',0),Handler)
         self.server.ledger=self.ledger;self.server.translator=self.translator
         self.thread=threading.Thread(target=self.server.serve_forever,daemon=True);self.thread.start()
