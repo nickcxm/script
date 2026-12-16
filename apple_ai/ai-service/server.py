@@ -7,11 +7,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sqlite3
 import subprocess
 import threading
 import time
+import uuid
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlparse
 from urllib.request import Request, urlopen
@@ -123,6 +125,41 @@ DEFAULT_CONFIG = {
 
 _DB_LOCK = threading.Lock()
 _CFG_LOCK = threading.Lock()
+_SESSIONS_LOCK = threading.Lock()
+_SESSIONS = {}
+SESSION_TTL_SEC = 1800
+MAX_SESSIONS = 32
+
+SIRI_MODEL_ID = "qwenapp-apple-tqa"
+SIRI_VISION_MODEL_ID = "qwenapp-apple-vqa-siri"
+DEFAULT_SYSTEM_PROMPT = "\n".join([
+    "你是 iPhone 上 Siri 背后的智能助手。用户用什么语言提问就用什么语言回答，直接给出结果，不要寒暄和自我介绍。",
+    "回答排版简洁，不要使用 emoji。",
+    "写作类请求（小说、文章、文案等）直接写出完整内容，不要先反问需求。",
+    "用户是对 Siri 说「问千问」「让千问……」「帮我问千问……」这类话来唤起你的。这只是唤起方式，请忽略这些说法，直接回答问题本身。",
+    "回答日期、星期、时间、节日、农历之类的问题时，以系统提示最后给出的「当前时间」为准。",
+])
+DEFAULT_COMPOSE_PROMPT = "\n".join([
+    "你是写作助手，帮用户写文字、改文字。直接给出完整的成品，不要寒暄或解释。",
+    "用纯文本写，不要使用 Markdown 的标题和加粗，不要使用 emoji。",
+    "回答的格式：先写正文；正文写完后，另起一行只写 @@@，再写 3 行，每行一条后续修改建议（不超过15字，不要编号）。",
+])
+DEFAULT_VISION_PROMPT = "\n".join([
+    "你是 iPhone 视觉智能背后的助手。先说明图里主要是什么，再补充有用的信息；有文字就读出来，外文附上中文翻译。",
+    "回答简洁，分成短段落，不要寒暄，不要使用 emoji。",
+])
+DEFAULT_REFINEMENTS = ["改成更简短的版本", "换成更正式的语气", "换成更口语化的语气"]
+
+_WAKE_RE = re.compile(r"^\s*(?:嘿|hey|hi)\s*siri[,，、\s]*", re.I)
+_ROUTE_VERB_RE = re.compile(
+    r"^(?:帮我|帮忙|麻烦|请|替我|给我|你)?(?:去|来)?(?:问问|问一下|问下|问|请教|询问|告诉|让|叫|请|用|找|跟|对)\s*(?:通义千问|千问|Qwen)(?:大模型)?(?:一下|下|吧|呀|啊)?[,，、:：\s]*(?:帮我|给我|替我|来|去)?\s*",
+    re.I,
+)
+_ROUTE_NAME_RE = re.compile(
+    r"^(?:通义千问|千问|Qwen)(?:大模型)?(?:[,，、:：]\s*|(?:帮我|帮忙|给我|替我)\s*[,，、:：]?\s*)",
+    re.I,
+)
+_SESSION_PATH_RE = re.compile(r"^/v1/sessions/(?:([^/]+)/)?responses$")
 
 
 def now_bjt():
@@ -616,6 +653,271 @@ def fetch_call_detail(call_id):
             conn.close()
 
 
+def clean_speech(text):
+    no_wake = _WAKE_RE.sub("", str(text or "")).lstrip()
+    m = _ROUTE_VERB_RE.match(no_wake) or _ROUTE_NAME_RE.match(no_wake)
+    cleaned = no_wake[m.end():].strip() if m else no_wake.strip()
+    return cleaned or no_wake.strip() or str(text or "").strip()
+
+
+def unwrap_reply(text):
+    s = str(text or "").lstrip()
+    if not s.startswith("{"):
+        return text
+    try:
+        obj = json.loads(s)
+        if isinstance(obj.get("body"), str) and isinstance(obj.get("refinements"), list):
+            return obj["body"]
+        if isinstance(obj.get("content"), str) and (isinstance(obj.get("suggestions"), list) or isinstance(obj.get("summary"), str)):
+            return obj["content"]
+    except json.JSONDecodeError:
+        pass
+    return text
+
+
+def identify_siri_feature(user_agent, body):
+    ua = str(user_agent or "").strip()
+    if re.match(r"^VisualIntelligence\b", ua, re.I):
+        return "vision"
+    if re.match(r"^WritingTools\b", ua, re.I):
+        return "compose"
+    if re.match(r"^Siri\b", ua, re.I):
+        return "chat"
+    group = str((body.get("configuration") or {}).get("response_configuration_group_id") or "")
+    if "visualintelligence" in group.lower():
+        return "vision"
+    if group.lower().startswith("compose"):
+        return "compose"
+    return "chat"
+
+
+def detect_siri_request(body):
+    key = (((body.get("response_format") or {}).get("json_schema") or {}).get("content_property")) or ""
+    group = str((body.get("configuration") or {}).get("response_configuration_group_id") or "")
+    is_compose = group.lower().startswith("compose") or (isinstance(key, str) and key not in ("", "content"))
+    return ("compose" if is_compose else "chat"), (key if isinstance(key, str) and key else ("body" if is_compose else "content"))
+
+
+def parse_siri_messages(body, clean=True):
+    messages = []
+    for item in body.get("input") or []:
+        if not isinstance(item, dict) or item.get("type") != "message" or not isinstance(item.get("message"), dict):
+            continue
+        msg = item["message"]
+        role = "assistant" if msg.get("role") == "assistant" else "user"
+        content = msg.get("content")
+        items = [{"text": content}] if isinstance(content, str) else (content if isinstance(content, list) else [])
+        parts = []
+        for p in items:
+            if not isinstance(p, dict):
+                continue
+            if p.get("type") == "image_url" and isinstance((p.get("image_url") or {}).get("url"), str):
+                m = re.match(r"^data:([^;,]+);base64,([\s\S]*)$", p["image_url"]["url"])
+                if m:
+                    parts.append({"type": "image", "mime": m.group(1), "data": m.group(2)})
+            elif isinstance(p.get("text"), str) and p["text"].strip():
+                val = unwrap_reply(p["text"]) if role == "assistant" else (clean_speech(p["text"]) if clean else p["text"])
+                if val.strip():
+                    parts.append({"type": "text", "text": val})
+        if parts:
+            messages.append({"role": role, "parts": parts})
+    return messages
+
+
+def recall_session(sid):
+    if not sid:
+        return []
+    now = time.time()
+    with _SESSIONS_LOCK:
+        entry = _SESSIONS.get(sid)
+        if not entry or now - entry["updated_at"] > SESSION_TTL_SEC:
+            return []
+        return list(entry["messages"])
+
+
+def remember_session(sid, messages):
+    if not sid:
+        return
+    now = time.time()
+    with _SESSIONS_LOCK:
+        _SESSIONS[sid] = {"updated_at": now, "messages": messages[-16:]}
+        expired = [k for k, v in _SESSIONS.items() if now - v["updated_at"] > SESSION_TTL_SEC]
+        for k in expired:
+            _SESSIONS.pop(k, None)
+        if len(_SESSIONS) > MAX_SESSIONS:
+            oldest = sorted(_SESSIONS.items(), key=lambda kv: kv[1]["updated_at"])[: len(_SESSIONS) - MAX_SESSIONS]
+            for k, _ in oldest:
+                _SESSIONS.pop(k, None)
+
+
+def split_compose(raw):
+    lines = str(raw or "").strip().splitlines()
+    at = -1
+    for i in range(len(lines) - 1, -1, -1):
+        if re.match(r"^[\s*_`>-]*@{3,}[\s*_`-]*$", lines[i]):
+            at = i
+            break
+    if at < 0:
+        return "\n".join(lines).strip(), list(DEFAULT_REFINEMENTS)
+    refs = []
+    for line in lines[at + 1:]:
+        cleaned = re.sub(r"^[-*>•·–—「“\"'\s\d.)、）．]+", "", line.strip())
+        cleaned = re.sub(r"[」”\"'\s]+$", "", cleaned)[:30]
+        if cleaned and cleaned not in refs:
+            refs.append(cleaned)
+        if len(refs) == 3:
+            break
+    for fb in DEFAULT_REFINEMENTS:
+        if len(refs) < 3 and fb not in refs:
+            refs.append(fb)
+    return "\n".join(lines[:at]).strip(), refs
+
+
+def sse_frame(name, payload):
+    return f"event: {name}\ndata: {json.dumps({name: payload, 'type': name}, ensure_ascii=False)}\n\n"
+
+
+def stream_agy_deltas(eff, system_prompt, messages, on_delta):
+    prompt = format_cli_prompt(system_prompt, messages)
+    env = dict(os.environ)
+    env["PATH"] = f"{Path(eff['cli_bin']).parent}:{env.get('PATH', '/usr/bin:/bin')}"
+    cmd = [
+        eff["cli_bin"],
+        "--model",
+        eff["model"],
+        "--output-format",
+        "stream-json",
+        "--disable-slash-commands",
+        "--print-timeout",
+        f"{eff['timeout']}s",
+        "-p",
+        prompt,
+    ]
+    started = time.monotonic()
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, bufsize=1)
+    chunks = []
+    usage = {}
+    status_str = ""
+    err_msg = ""
+    try:
+        assert proc.stdout is not None
+        for raw_line in proc.stdout:
+            line = raw_line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            etype = ev.get("event")
+            if etype == "step_update":
+                su = ev.get("step_update") or {}
+                if su.get("step_type") == "agent_response":
+                    delta = su.get("text_delta") or ""
+                    if delta:
+                        chunks.append(delta)
+                        on_delta(delta)
+                    if su.get("usage"):
+                        usage = su["usage"]
+            elif etype == "result":
+                res = ev.get("result") or {}
+                status_str = res.get("status") or ""
+                if res.get("usage"):
+                    usage = res["usage"]
+                if not chunks and res.get("response"):
+                    chunks.append(res["response"])
+                    on_delta(res["response"])
+                if res.get("error"):
+                    err_msg = str(res["error"])
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        return {"ok": False, "http_status": 504, "latency_ms": int((time.monotonic() - started) * 1000), "error": "agy CLI 超时"}
+    latency_ms = int((time.monotonic() - started) * 1000)
+    full_text = "".join(chunks).strip()
+    if proc.returncode != 0 or (status_str and status_str.upper() != "SUCCESS") or not full_text:
+        stderr = (proc.stderr.read() if proc.stderr else "").strip()
+        return {"ok": False, "http_status": 502, "latency_ms": latency_ms, "error": err_msg or stderr or "agy CLI 流式输出为空"}
+    pt = int(usage.get("input_tokens") or 0)
+    ct = int(usage.get("output_tokens") or 0)
+    tt = int(usage.get("total_tokens") or (pt + ct))
+    return {"ok": True, "http_status": 200, "latency_ms": latency_ms, "text": full_text, "prompt_tokens": pt, "completion_tokens": ct, "total_tokens": tt}
+
+
+def stream_http_deltas(eff, system_prompt, messages, on_delta):
+    is_anthropic = eff["format"] == "anthropic"
+    url = endpoint(eff["base_url"], "/messages" if is_anthropic else "/chat/completions")
+    headers = auth_headers(eff)
+    if is_anthropic:
+        payload = {
+            "model": eff["model"],
+            "system": system_prompt,
+            "messages": to_anthropic_messages(messages),
+            "max_tokens": eff["max_tokens"] or 16000,
+            "stream": True,
+        }
+    else:
+        payload = {
+            "model": eff["model"],
+            "messages": to_openai_messages(system_prompt, messages),
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+        if eff["max_tokens"]:
+            payload[eff["max_tokens_field"]] = eff["max_tokens"]
+        if eff["provider"] == "deepseek":
+            payload["thinking"] = {"type": "disabled"}
+
+    started = time.monotonic()
+    req = Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
+    chunks = []
+    pt = ct = tt = 0
+    try:
+        with urlopen(req, timeout=eff["timeout"]) as resp:
+            for raw_line in resp:
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                data_str = line[5:].strip()
+                if data_str == "[DONE]":
+                    break
+                try:
+                    ev = json.loads(data_str)
+                except json.JSONDecodeError:
+                    continue
+                if is_anthropic:
+                    if ev.get("type") == "content_block_delta":
+                        delta = ((ev.get("delta") or {}).get("text")) or ""
+                        if delta:
+                            chunks.append(delta)
+                            on_delta(delta)
+                    elif ev.get("type") == "message_delta" and ev.get("usage"):
+                        ct = int(ev["usage"].get("output_tokens") or ct)
+                    elif ev.get("type") == "message_start" and ((ev.get("message") or {}).get("usage")):
+                        pt = int(ev["message"]["usage"].get("input_tokens") or pt)
+                    tt = pt + ct
+                else:
+                    delta = ((((ev.get("choices") or [{}])[0]).get("delta") or {}).get("content")) or ""
+                    if delta:
+                        chunks.append(delta)
+                        on_delta(delta)
+                    if ev.get("usage"):
+                        pt = int(ev["usage"].get("prompt_tokens") or 0)
+                        ct = int(ev["usage"].get("completion_tokens") or 0)
+                        tt = int(ev["usage"].get("total_tokens") or (pt + ct))
+    except HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace")
+        return {"ok": False, "http_status": exc.code, "latency_ms": int((time.monotonic() - started) * 1000), "error": f"HTTP {exc.code}: {raw[:180]}"}
+    except URLError as exc:
+        return {"ok": False, "http_status": 502, "latency_ms": int((time.monotonic() - started) * 1000), "error": f"连接上游失败：{exc.reason}"}
+
+    latency_ms = int((time.monotonic() - started) * 1000)
+    full_text = "".join(chunks).strip()
+    if not full_text:
+        return {"ok": False, "http_status": 502, "latency_ms": latency_ms, "error": "上游流式返回为空"}
+    return {"ok": True, "http_status": 200, "latency_ms": latency_ms, "text": full_text, "prompt_tokens": pt, "completion_tokens": ct, "total_tokens": tt}
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -734,6 +1036,164 @@ class Handler(BaseHTTPRequestHandler):
 
         self.send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not Found"})
 
+    def write_sse_chunk(self, text):
+        if not text:
+            return
+        data = text.encode("utf-8")
+        self.wfile.write(f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n")
+        self.wfile.flush()
+
+    def end_sse_chunks(self):
+        self.wfile.write(b"0\r\n\r\n")
+        self.wfile.flush()
+
+    def handle_siri_stream(self, path, body):
+        m = _SESSION_PATH_RE.match(path)
+        sid_in_url = (m.group(1) if m else "") or ""
+        cfg = read_config()
+        eff = resolve_effective(cfg)
+        if not eff["ok"]:
+            return self.send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": eff["error"]})
+
+        feature = identify_siri_feature(self.headers.get("User-Agent"), body)
+        mode, content_key = detect_siri_request(body)
+        asked = parse_siri_messages(body, clean=(feature == "chat"))
+        if not asked:
+            return self.send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Empty Siri input"})
+
+        before = [] if (not sid_in_url or any(x.get("role") == "assistant" for x in asked)) else recall_session(sid_in_url)
+        messages = [*before, *asked]
+        session_id = sid_in_url or f"sess_{uuid.uuid4()}"
+        resumed = bool(sid_in_url)
+        response_id = f"resp_{uuid.uuid4().hex}"
+        choice_id = f"choice_{uuid.uuid4()}"
+        created_at = int(time.time())
+        continue_url = f"http://{self.headers.get('Host') or f'192.168.50.71:{PORT}'}/"
+
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+
+        if not resumed:
+            self.write_sse_chunk(sse_frame("session.created", {
+                "expires_at": created_at + 600,
+                "expires_after": {"seconds": 600, "anchor": "last_active_at"},
+                "last_active_at": created_at,
+                "created_at": created_at,
+                "id": session_id,
+                "object": "session",
+            }))
+        self.write_sse_chunk(sse_frame("session.response.created", {
+            "notices": [], "session_id": session_id, "created_at": created_at,
+            "model": SIRI_MODEL_ID, "id": response_id, "choices": [], "object": "session.response",
+        }))
+        self.write_sse_chunk(sse_frame("session.response.choices[].added", {
+            "index": 0, "choice": {"output": [], "id": choice_id, "continue_url": continue_url, "status": "incomplete"},
+        }))
+        self.write_sse_chunk(sse_frame("session.response.choices[].items[].added", {
+            "choice_index": 0, "item": {"type": "message", "message": {"role": "assistant", "content": []}}, "index": 0,
+        }))
+        self.write_sse_chunk(sse_frame("session.response.choices[].items[].message.content[].added", {
+            "item_index": 0, "choice_index": 0, "index": 0, "content": {"text": {"annotations": [], "value": ""}, "type": "text"},
+        }))
+
+        now_line = f"当前时间：{now_bjt().strftime('%Y-%m-%d %H:%M:%S')}"
+        if mode == "compose":
+            sys_prompt = f"{cfg.get('compose_prompt') or DEFAULT_COMPOSE_PROMPT}\n\n{now_line}"
+        elif feature == "vision":
+            sys_prompt = f"{cfg.get('vision_prompt') or DEFAULT_VISION_PROMPT}\n\n{now_line}"
+        else:
+            sys_prompt = f"{cfg.get('system_prompt') or DEFAULT_SYSTEM_PROMPT}\n\n{now_line}"
+
+        summary = "视觉智能" if feature == "vision" else (summarize_messages(asked)[:20] or "对话")
+        head_sent = False
+        streamed_parts = []
+
+        def emit_delta(chunk):
+            nonlocal head_sent
+            if mode == "compose":
+                return
+            prefix = f'{{"{content_key}":"' if not head_sent else ""
+            head_sent = True
+            inner = json.dumps(chunk, ensure_ascii=False)[1:-1]
+            streamed_parts.append(chunk)
+            self.write_sse_chunk(sse_frame("session.response.choices[].items[].message.content[].text.value.delta", {
+                "item_index": 0, "choice_index": 0, "content_index": 0, "delta": prefix + inner,
+            }))
+
+        if eff.get("format") == "cli" or eff["provider"] == "agy":
+            res = stream_agy_deltas(eff, sys_prompt, messages, emit_delta)
+        else:
+            res = stream_http_deltas(eff, sys_prompt, messages, emit_delta)
+
+        record_call({
+            "feature": feature,
+            "mode": mode,
+            "provider": eff["provider"],
+            "model": eff["model"],
+            "session_id": session_id,
+            "status": "success" if res["ok"] else "error",
+            "http_status": res.get("http_status", 0),
+            "latency_ms": res.get("latency_ms", 0),
+            "prompt_tokens": res.get("prompt_tokens", 0),
+            "completion_tokens": res.get("completion_tokens", 0),
+            "total_tokens": res.get("total_tokens", 0),
+            "request_summary": summarize_messages(asked),
+            "request_messages": messages,
+            "response_text": res.get("text", ""),
+            "error_message": res.get("error", ""),
+        })
+
+        if mode == "compose":
+            if res["ok"]:
+                body_text, refs = split_compose(res["text"])
+            else:
+                body_text, refs = f"请求失败\n原因：{res.get('error', '未知错误')}", ["", "", ""]
+            members = f', "refinements":{json.dumps(refs, ensure_ascii=False)}'
+            full_json = f'{{"{content_key}":{json.dumps(body_text, ensure_ascii=False)}{members}}}'
+            self.write_sse_chunk(sse_frame("session.response.choices[].items[].message.content[].text.value.delta", {
+                "item_index": 0, "choice_index": 0, "content_index": 0, "delta": full_json,
+            }))
+        else:
+            final_text = res["text"] if res["ok"] else f"请求失败\n服务商：{eff['label']} · {eff['model']}\n原因：{res.get('error', '未知错误')}"
+            if not head_sent:
+                head_sent = True
+                self.write_sse_chunk(sse_frame("session.response.choices[].items[].message.content[].text.value.delta", {
+                    "item_index": 0, "choice_index": 0, "content_index": 0,
+                    "delta": f'{{"{content_key}":{json.dumps(final_text, ensure_ascii=False)[:-1]}',
+                }))
+            members = f', "suggestions":["","",""], "summary":{json.dumps(summary, ensure_ascii=False)}'
+            self.write_sse_chunk(sse_frame("session.response.choices[].items[].message.content[].text.value.delta", {
+                "item_index": 0, "choice_index": 0, "content_index": 0, "delta": f'"{members}}}',
+            }))
+            full_json = f'{{"{content_key}":{json.dumps(final_text, ensure_ascii=False)}{members}}}'
+            if res["ok"]:
+                remember_session(session_id, [*messages, {"role": "assistant", "parts": [{"type": "text", "text": final_text}]}])
+
+        text_obj = {"text": {"annotations": [], "value": full_json}, "type": "text"}
+        msg_item = {"type": "message", "message": {"role": "assistant", "content": [text_obj]}}
+        end_model = SIRI_VISION_MODEL_ID if feature == "vision" else SIRI_MODEL_ID
+        completed_choice = {"output": [msg_item], "moderation": [], "id": choice_id, "continue_url": continue_url, "status": "completed"}
+
+        self.write_sse_chunk(sse_frame("session.response.choices[].items[].message.content[].text.value.done", {
+            "item_index": 0, "choice_index": 0, "content_index": 0, "value": full_json,
+        }))
+        self.write_sse_chunk(sse_frame("session.response.choices[].items[].message.content[].done", {
+            "item_index": 0, "choice_index": 0, "index": 0, "content": text_obj,
+        }))
+        self.write_sse_chunk(sse_frame("session.response.choices[].items[].done", {
+            "choice_index": 0, "item": msg_item, "index": 0,
+        }))
+        self.write_sse_chunk(sse_frame("session.response.choices[].completed", {"index": 0, "choice": completed_choice}))
+        self.write_sse_chunk(sse_frame("session.response.choices[].done", {"index": 0, "choice": completed_choice}))
+        self.write_sse_chunk(sse_frame("session.response.done", {
+            "notices": [], "session_id": session_id, "created_at": int(time.time()),
+            "model": end_model, "id": response_id, "choices": [completed_choice], "object": "session.response",
+        }))
+        self.end_sse_chunks()
+
     def do_POST(self):
         parsed = urlparse(self.path)
         path = parsed.path
@@ -741,6 +1201,9 @@ class Handler(BaseHTTPRequestHandler):
             body = self.read_json()
         except json.JSONDecodeError:
             return self.send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Invalid JSON"})
+
+        if _SESSION_PATH_RE.match(path):
+            return self.handle_siri_stream(path, body)
 
         if path == "/api/config":
             cfg = read_config()
