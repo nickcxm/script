@@ -92,6 +92,13 @@ class ServerTests(unittest.TestCase):
         import shutil
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
+    def test_global_enabled_switch_persists(self):
+        cfg = self.srv.read_config()
+        self.assertTrue(cfg["enabled"])
+        cfg["enabled"] = False
+        self.srv.write_config(cfg)
+        self.assertFalse(self.srv.read_config()["enabled"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -45,6 +45,7 @@ async function loadAll() {
     $('relayUrl').value = cfgRes.config.relay_url || '';
     $('relayFormat').value = cfgRes.config.relay_format || 'openai';
     $('accountText').value = cfgRes.config.account_text || '{provider} · {model}';
+    $('globalEnabled').checked = cfgRes.config.enabled !== false;
     $('enableChat').checked = cfgRes.config.enable_chat !== false;
     $('enableCompose').checked = cfgRes.config.enable_compose !== false;
     $('enableVision').checked = cfgRes.config.enable_vision !== false;
@@ -53,7 +54,9 @@ async function loadAll() {
   }
 
   if (statusRes.ok) {
-    $('statusLine').textContent = statusRes.configured
+    $('statusLine').textContent = !statusRes.enabled
+      ? '总开关已关闭 · 所有请求不经过 mini，直接放行给千问'
+      : statusRes.configured
       ? `已就绪 · 当前激活：${statusRes.label} · ${statusRes.model}`
       : `未配置就绪（${statusRes.error}）· Surge 请求将原样放行给千问`;
   }
@@ -162,6 +165,7 @@ $('saveBtn').onclick = async () => {
     relay_url: $('relayUrl').value.trim(),
     relay_format: $('relayFormat').value,
     account_text: $('accountText').value.trim() || '{provider} · {model}',
+    enabled: $('globalEnabled').checked,
     enable_chat: $('enableChat').checked,
     enable_compose: $('enableCompose').checked,
     enable_vision: $('enableVision').checked,

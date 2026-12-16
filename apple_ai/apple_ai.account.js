@@ -52,7 +52,7 @@
       if (err || (resp?.status ?? resp?.statusCode ?? 0) !== 200) return $done({});
       try {
         const status = JSON.parse(data || '{}');
-        if (!status.configured || status.switches?.account === false) return $done({});
+        if (status.enabled === false || !status.configured || status.switches?.account === false) return $done({});
         const display =
           renderAccountName(status.account_text || '{provider} · {model}', {
             provider: status.label || status.provider,

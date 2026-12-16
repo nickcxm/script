@@ -27,6 +27,13 @@
       }
       try {
         const s = JSON.parse(data || '{}');
+        if (s.enabled === false) {
+          return $done({
+            title: 'Apple AI · 已暂停',
+            content: `Mini 总开关已关闭\n当前所有请求不经过 mini，直接放行给千问\n管理页：${miniUrl}`,
+            style: 'info',
+          });
+        }
         if (!s.configured) {
           return $done({
             title: 'Apple AI · 未配置模型',

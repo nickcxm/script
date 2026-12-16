@@ -96,8 +96,8 @@
       }
 
       const st = statusRes.data || {};
-      if (statusRes.status !== 200 || !st.configured || st.switches?.[feature] === false) {
-        if (cfg.debug) console.log(`[AppleAI] 未就绪或已关闭(${feature})，原样放行给千问`);
+      if (statusRes.status !== 200 || st.enabled === false || !st.configured || st.switches?.[feature] === false) {
+        if (cfg.debug) console.log(`[AppleAI] 已关闭或未就绪(${feature})，原样放行给千问`);
         return finish({});
       }
 

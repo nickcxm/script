@@ -116,6 +116,7 @@ DEFAULT_CONFIG = {
     "max_tokens": 0,
     "timeout": 60,
     "account_text": "{provider} · {model}",
+    "enabled": True,
     "enable_chat": True,
     "enable_compose": True,
     "enable_vision": True,
@@ -238,7 +239,7 @@ def read_config():
             for k in ("max_tokens", "timeout"):
                 if isinstance(raw.get(k), int):
                     cfg[k] = raw[k]
-            for k in ("enable_chat", "enable_compose", "enable_vision", "enable_account"):
+            for k in ("enabled", "enable_chat", "enable_compose", "enable_vision", "enable_account"):
                 if isinstance(raw.get(k), bool):
                     cfg[k] = raw[k]
             for sec in ("models", "keys"):
@@ -1007,6 +1008,7 @@ class Handler(BaseHTTPRequestHandler):
                 HTTPStatus.OK,
                 {
                     "ok": True,
+                    "enabled": cfg.get("enabled", True),
                     "configured": eff["ok"],
                     "error": eff.get("error", ""),
                     "provider": eff.get("provider", ""),
@@ -1041,6 +1043,7 @@ class Handler(BaseHTTPRequestHandler):
                         "max_tokens": cfg["max_tokens"],
                         "timeout": cfg["timeout"],
                         "account_text": cfg["account_text"],
+                        "enabled": cfg["enabled"],
                         "enable_chat": cfg["enable_chat"],
                         "enable_compose": cfg["enable_compose"],
                         "enable_vision": cfg["enable_vision"],
@@ -1083,6 +1086,8 @@ class Handler(BaseHTTPRequestHandler):
         m = _SESSION_PATH_RE.match(path)
         sid_in_url = (m.group(1) if m else "") or ""
         cfg = read_config()
+        if not cfg.get("enabled", True):
+            return self.send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": "Mini AI 总开关已关闭"})
         eff = resolve_effective(cfg)
         if not eff["ok"]:
             return self.send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": eff["error"]})
@@ -1248,7 +1253,7 @@ class Handler(BaseHTTPRequestHandler):
                         cfg[k] = int(body[k] or 0)
                     except (TypeError, ValueError):
                         pass
-            for k in ("enable_chat", "enable_compose", "enable_vision", "enable_account"):
+            for k in ("enabled", "enable_chat", "enable_compose", "enable_vision", "enable_account"):
                 if k in body:
                     cfg[k] = bool(body[k])
             if isinstance(body.get("models"), dict):
