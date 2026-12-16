@@ -648,7 +648,8 @@ def fetch_stats(month=None):
                 """
                 SELECT id, created_at, feature, mode, provider, model, status, http_status,
                        latency_ms, prompt_tokens, completion_tokens, total_tokens,
-                       request_summary, error_message
+                       request_summary, error_message,
+                       (instr(request_messages, '"image"') > 0) AS has_image
                 FROM calls
                 ORDER BY id DESC
                 LIMIT 50

@@ -86,7 +86,7 @@ async function loadAll() {
               <td class="${r.status === 'success' ? 'badge-ok' : 'badge-err'}">${r.status}</td>
               <td>${r.latency_ms} ms</td>
               <td>${r.total_tokens}</td>
-              <td class="summary">${escapeHtml(r.request_summary || r.error_message || '')}</td>
+              <td class="summary">${r.has_image ? '<span class="tag-img">图片</span>' : ''}${escapeHtml(r.request_summary || r.error_message || '')}</td>
             </tr>`
           )
           .join('')}</tbody></table>`
@@ -107,6 +107,35 @@ async function showDetail(id) {
   if (!res.ok) return;
   const item = res.item;
   $('detailId').textContent = item.id;
+
+  const images = [];
+  const cleanMessages = (item.request_messages || []).map((m) => ({
+    ...m,
+    parts: (m.parts || []).map((p) => {
+      if (p && p.type === 'image' && typeof p.data === 'string' && p.data) {
+        const mime = /^image\/[a-z0-9.+-]+$/i.test(p.mime || '') ? p.mime : 'image/jpeg';
+        images.push({ mime, data: p.data });
+        return { type: 'image', mime, data: `<base64: ${p.data.length} chars>` };
+      }
+      return p;
+    }),
+  }));
+
+  const imgBox = $('detailImages');
+  if (images.length) {
+    imgBox.innerHTML = '';
+    images.forEach((img, idx) => {
+      const el = document.createElement('img');
+      el.src = `data:${img.mime};base64,${img.data}`;
+      el.alt = `图片 ${idx + 1}`;
+      imgBox.appendChild(el);
+    });
+    imgBox.classList.remove('hidden');
+  } else {
+    imgBox.innerHTML = '';
+    imgBox.classList.add('hidden');
+  }
+
   $('detailBody').textContent = JSON.stringify(
     {
       created_at: item.created_at,
@@ -118,7 +147,7 @@ async function showDetail(id) {
       http_status: item.http_status,
       latency_ms: item.latency_ms,
       tokens: { prompt: item.prompt_tokens, completion: item.completion_tokens, total: item.total_tokens },
-      request_messages: item.request_messages,
+      request_messages: cleanMessages,
       response_text: item.response_text,
       error_message: item.error_message,
     },
