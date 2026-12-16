@@ -18,7 +18,13 @@ function syncProviderUI() {
   $('modelInput').value = state.config.models?.[p] || info.default_model || '';
   const mask = state.config.key_masks?.[p];
   $('keyInput').value = '';
-  $('keyInput').placeholder = mask ? `已配置：${mask}` : '未配置，请输入 API Key';
+  if (p === 'agy') {
+    $('keyInput').disabled = true;
+    $('keyInput').placeholder = 'AGY CLI 使用本机登录态，无需填写 API Key';
+  } else {
+    $('keyInput').disabled = false;
+    $('keyInput').placeholder = mask ? `已配置：${mask}` : '未配置，请输入 API Key';
+  }
   $('relayBox').classList.toggle('hidden', p !== 'relay');
   $('modelSelect').classList.add('hidden');
 }

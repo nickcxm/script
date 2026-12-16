@@ -59,6 +59,26 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(detail["response_text"], "晴天。")
         self.assertEqual(detail["request_messages"][0]["role"], "user")
 
+    def test_agy_provider_prompt_and_cli_parsing(self):
+        from unittest import mock
+        cfg = self.srv.read_config()
+        cfg["provider"] = "agy"
+        cfg["models"]["agy"] = "gemini-4-neon-medium"
+        with mock.patch.object(self.srv, "find_agy_bin", return_value="/usr/local/bin/agy"):
+            eff = self.srv.resolve_effective(cfg)
+        self.assertTrue(eff["ok"])
+        self.assertEqual(eff["provider"], "agy")
+        self.assertEqual(eff["model"], "gemini-4-neon-medium")
+
+        fake_json = '{"status":"SUCCESS","response":"Hello from AGY\\n","usage":{"input_tokens":100,"output_tokens":5,"total_tokens":105}}'
+        completed = mock.Mock(returncode=0, stdout=fake_json, stderr="")
+        with mock.patch.object(self.srv.subprocess, "run", return_value=completed) as run_mock:
+            res = self.srv.call_upstream(eff, "Be concise.", [{"role": "user", "parts": [{"type": "text", "text": "Hi"}]}])
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["text"], "Hello from AGY")
+        self.assertEqual(res["total_tokens"], 105)
+        self.assertIn("gemini-4-neon-medium", run_mock.call_args[0][0])
+
 
 if __name__ == "__main__":
     unittest.main()

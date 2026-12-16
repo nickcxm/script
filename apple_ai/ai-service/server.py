@@ -7,7 +7,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
+import subprocess
 import threading
 import time
 from urllib.error import HTTPError, URLError
@@ -75,6 +77,14 @@ PROVIDERS = {
         "max_tokens_field": "max_tokens",
         "third_party": True,
     },
+    "agy": {
+        "label": "AGY CLI",
+        "format": "cli",
+        "base_url": "local://agy",
+        "default_model": "gemini-4-neon-medium",
+        "vision": False,
+        "max_tokens_field": "max_tokens",
+    },
 }
 
 DEFAULT_CONFIG = {
@@ -86,6 +96,7 @@ DEFAULT_CONFIG = {
         "gemini": "gemini-3.5-flash-lite",
         "deepseek": "deepseek-flash",
         "relay": "",
+        "agy": "gemini-4-neon-medium",
     },
     "keys": {
         "grok": "",
@@ -94,6 +105,7 @@ DEFAULT_CONFIG = {
         "gemini": "",
         "deepseek": "",
         "relay": "",
+        "agy": "",
     },
     "relay_url": "",
     "relay_format": "openai",
@@ -229,6 +241,16 @@ def normalize_relay_url(raw):
     return url + "/v1"
 
 
+def find_agy_bin():
+    found = shutil.which("agy")
+    if found:
+        return found
+    for candidate in (Path.home() / ".local" / "bin" / "agy", Path("/opt/homebrew/bin/agy"), Path("/usr/local/bin/agy")):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return ""
+
+
 def resolve_effective(cfg):
     provider = str(cfg.get("provider") or "grok").strip().lower()
     if provider not in PROVIDERS:
@@ -238,6 +260,11 @@ def resolve_effective(cfg):
     key = str(cfg.get("keys", {}).get(provider) or "").strip()
     if key.lower().startswith("bearer "):
         key = key[7:].strip()
+    cli_bin = ""
+    if provider == "agy":
+        cli_bin = find_agy_bin()
+        if not cli_bin:
+            return {"ok": False, "error": "本机未找到 agy CLI（~/.local/bin/agy）", "provider": provider, "label": preset["label"], "model": model}
     base_url = normalize_relay_url(cfg.get("relay_url")) if provider == "relay" else preset["base_url"]
     fmt = preset["format"]
     if provider == "relay":
@@ -247,7 +274,7 @@ def resolve_effective(cfg):
         return {"ok": False, "error": "中转地址（relay_url）未配置", "provider": provider, "label": preset["label"], "model": model}
     if not model:
         return {"ok": False, "error": f"{preset['label']} 模型名称未配置", "provider": provider, "label": preset["label"], "model": ""}
-    if not key and provider != "relay":
+    if not key and provider not in ("relay", "agy"):
         return {"ok": False, "error": f"{preset['label']} API Key 未配置", "provider": provider, "label": preset["label"], "model": model}
     vision = preset["vision"] and not (provider == "deepseek" and model.lower().startswith("deepseek-v4-pro"))
     timeout = max(10, min(110, int(cfg.get("timeout") or 60)))
@@ -259,6 +286,7 @@ def resolve_effective(cfg):
         "format": fmt,
         "base_url": base_url,
         "key": key,
+        "cli_bin": cli_bin,
         "model": model,
         "vision": vision,
         "third_party": bool(preset.get("third_party")),
@@ -338,7 +366,88 @@ def http_json(method, url, headers, payload=None, timeout=60):
         raise RuntimeError(f"连接上游失败：{exc.reason}") from exc
 
 
+def format_cli_prompt(system_prompt, messages):
+    sections = []
+    if system_prompt:
+        sections.append(f"[System Instructions]\n{system_prompt.strip()}")
+    if len(messages) == 1 and messages[0].get("role") != "assistant":
+        text = "\n".join(str(p.get("text") or "[图片]") if p.get("type") == "text" else "[图片]" for p in (messages[0].get("parts") or []))
+        sections.append(text.strip())
+    else:
+        turns = []
+        for m in messages:
+            role = "Assistant" if m.get("role") == "assistant" else "User"
+            text = "\n".join(str(p.get("text") or "") if p.get("type") == "text" else "[图片]" for p in (m.get("parts") or []))
+            if text.strip():
+                turns.append(f"{role}: {text.strip()}")
+        sections.append("\n\n".join(turns))
+    return "\n\n".join(s for s in sections if s)
+
+
+def call_agy(eff, system_prompt, messages):
+    prompt = format_cli_prompt(system_prompt, messages)
+    env = dict(os.environ)
+    env["PATH"] = f"{Path(eff['cli_bin']).parent}:{env.get('PATH', '/usr/bin:/bin')}"
+    cmd = [
+        eff["cli_bin"],
+        "--model",
+        eff["model"],
+        "--output-format",
+        "json",
+        "--disable-slash-commands",
+        "--print-timeout",
+        f"{eff['timeout']}s",
+        "-p",
+        prompt,
+    ]
+    started = time.monotonic()
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=eff["timeout"] + 5)
+    except subprocess.TimeoutExpired:
+        latency_ms = int((time.monotonic() - started) * 1000)
+        return {"ok": False, "http_status": 504, "latency_ms": latency_ms, "error": f"agy CLI 超时（>{eff['timeout']}s）"}
+    except OSError as exc:
+        latency_ms = int((time.monotonic() - started) * 1000)
+        return {"ok": False, "http_status": 500, "latency_ms": latency_ms, "error": f"启动 agy CLI 失败：{exc}"}
+
+    latency_ms = int((time.monotonic() - started) * 1000)
+    stdout = (proc.stdout or "").strip()
+    stderr = (proc.stderr or "").strip()
+    if proc.returncode != 0:
+        return {"ok": False, "http_status": 502, "latency_ms": latency_ms, "error": f"agy CLI 退出码 {proc.returncode}: {(stderr or stdout)[:200]}"}
+
+    data = None
+    for line in reversed(stdout.splitlines()):
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                data = json.loads(line)
+                break
+            except json.JSONDecodeError:
+                pass
+    if not isinstance(data, dict):
+        return {"ok": False, "http_status": 502, "latency_ms": latency_ms, "error": f"agy CLI 返回非 JSON：{stdout[:160]}"}
+    if data.get("status") not in ("SUCCESS", "success", None) or not str(data.get("response") or "").strip():
+        return {"ok": False, "http_status": 502, "latency_ms": latency_ms, "error": str(data.get("error") or "agy CLI 返回内容为空")}
+
+    usage = data.get("usage") or {}
+    pt = int(usage.get("input_tokens") or 0)
+    ct = int(usage.get("output_tokens") or 0)
+    tt = int(usage.get("total_tokens") or (pt + ct))
+    return {
+        "ok": True,
+        "http_status": 200,
+        "latency_ms": latency_ms,
+        "text": str(data["response"]).strip(),
+        "prompt_tokens": pt,
+        "completion_tokens": ct,
+        "total_tokens": tt,
+    }
+
+
 def call_upstream(eff, system_prompt, messages):
+    if eff.get("format") == "cli" or eff.get("provider") == "agy":
+        return call_agy(eff, system_prompt, messages)
     is_anthropic = eff["format"] == "anthropic"
     url = endpoint(eff["base_url"], "/messages" if is_anthropic else "/chat/completions")
     headers = auth_headers(eff)
@@ -675,6 +784,18 @@ class Handler(BaseHTTPRequestHandler):
             eff = resolve_effective(cfg)
             if not eff["ok"]:
                 return self.send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": eff["error"]})
+            if eff["provider"] == "agy":
+                try:
+                    proc = subprocess.run([eff["cli_bin"], "models"], capture_output=True, text=True, timeout=15)
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    return self.send_json(HTTPStatus.BAD_GATEWAY, {"ok": False, "error": f"agy models 失败：{exc}"})
+                models = []
+                for line in (proc.stdout or "").splitlines():
+                    line = line.strip()
+                    if not line or line.startswith("Fetching"):
+                        continue
+                    models.append(line.split()[0])
+                return self.send_json(HTTPStatus.OK, {"ok": True, "models": models})
             root = eff["base_url"].rstrip("/")
             url = f"{root}/models?limit=1000" if eff["format"] == "anthropic" else f"{root}/models"
             try:
