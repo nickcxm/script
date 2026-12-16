@@ -79,6 +79,19 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(res["total_tokens"], 105)
         self.assertIn("gemini-4-neon-medium", run_mock.call_args[0][0])
 
+    def test_prepare_cli_prompt_writes_and_cleans_image(self):
+        b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+        prompt, tmp_dir = self.srv.prepare_cli_prompt(
+            "sys",
+            [{"role": "user", "parts": [{"type": "image", "mime": "image/png", "data": b64}, {"type": "text", "text": "what is this"}]}],
+        )
+        self.assertIsNotNone(tmp_dir)
+        self.assertIn("view_file", prompt)
+        img_file = Path(tmp_dir) / "image_1.png"
+        self.assertTrue(img_file.is_file())
+        import shutil
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4,6 +4,7 @@
 from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import base64
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import tempfile
 import threading
 import time
 import uuid
@@ -84,7 +86,7 @@ PROVIDERS = {
         "format": "cli",
         "base_url": "local://agy",
         "default_model": "gemini-4-neon-medium",
-        "vision": False,
+        "vision": True,
         "max_tokens_field": "max_tokens",
     },
 }
@@ -403,26 +405,48 @@ def http_json(method, url, headers, payload=None, timeout=60):
         raise RuntimeError(f"连接上游失败：{exc.reason}") from exc
 
 
-def format_cli_prompt(system_prompt, messages):
+def prepare_cli_prompt(system_prompt, messages):
+    tmp_dir = None
+    img_idx = 0
+
+    def render_part(part):
+        nonlocal tmp_dir, img_idx
+        if part.get("type") != "image":
+            return str(part.get("text") or "")
+        data = str(part.get("data") or "").strip()
+        if not data:
+            return "[图片]"
+        if tmp_dir is None:
+            tmp_dir = tempfile.mkdtemp(prefix="apple_ai_img_")
+        img_idx += 1
+        mime = str(part.get("mime") or "image/jpeg").lower()
+        ext = "png" if "png" in mime else "webp" if "webp" in mime else "jpg"
+        img_path = Path(tmp_dir) / f"image_{img_idx}.{ext}"
+        try:
+            img_path.write_bytes(base64.b64decode(data))
+            return f"[用户发送了图片文件：{img_path}，请先调用 view_file 工具查看该图片后再回答]"
+        except (ValueError, OSError):
+            return "[图片解析失败]"
+
     sections = []
     if system_prompt:
         sections.append(f"[System Instructions]\n{system_prompt.strip()}")
     if len(messages) == 1 and messages[0].get("role") != "assistant":
-        text = "\n".join(str(p.get("text") or "[图片]") if p.get("type") == "text" else "[图片]" for p in (messages[0].get("parts") or []))
+        text = "\n".join(render_part(p) for p in (messages[0].get("parts") or []))
         sections.append(text.strip())
     else:
         turns = []
         for m in messages:
             role = "Assistant" if m.get("role") == "assistant" else "User"
-            text = "\n".join(str(p.get("text") or "") if p.get("type") == "text" else "[图片]" for p in (m.get("parts") or []))
+            text = "\n".join(render_part(p) for p in (m.get("parts") or []))
             if text.strip():
                 turns.append(f"{role}: {text.strip()}")
         sections.append("\n\n".join(turns))
-    return "\n\n".join(s for s in sections if s)
+    return "\n\n".join(s for s in sections if s), tmp_dir
 
 
 def call_agy(eff, system_prompt, messages):
-    prompt = format_cli_prompt(system_prompt, messages)
+    prompt, tmp_dir = prepare_cli_prompt(system_prompt, messages)
     env = dict(os.environ)
     env["PATH"] = f"{Path(eff['cli_bin']).parent}:{env.get('PATH', '/usr/bin:/bin')}"
     cmd = [
@@ -434,9 +458,10 @@ def call_agy(eff, system_prompt, messages):
         "--disable-slash-commands",
         "--print-timeout",
         f"{eff['timeout']}s",
-        "-p",
-        prompt,
     ]
+    if tmp_dir:
+        cmd.extend(["--add-dir", tmp_dir])
+    cmd.extend(["-p", prompt])
     started = time.monotonic()
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=eff["timeout"] + 5)
@@ -446,6 +471,9 @@ def call_agy(eff, system_prompt, messages):
     except OSError as exc:
         latency_ms = int((time.monotonic() - started) * 1000)
         return {"ok": False, "http_status": 500, "latency_ms": latency_ms, "error": f"启动 agy CLI 失败：{exc}"}
+    finally:
+        if tmp_dir:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
     latency_ms = int((time.monotonic() - started) * 1000)
     stdout = (proc.stdout or "").strip()
@@ -778,7 +806,7 @@ def sse_frame(name, payload):
 
 
 def stream_agy_deltas(eff, system_prompt, messages, on_delta):
-    prompt = format_cli_prompt(system_prompt, messages)
+    prompt, tmp_dir = prepare_cli_prompt(system_prompt, messages)
     env = dict(os.environ)
     env["PATH"] = f"{Path(eff['cli_bin']).parent}:{env.get('PATH', '/usr/bin:/bin')}"
     cmd = [
@@ -790,9 +818,10 @@ def stream_agy_deltas(eff, system_prompt, messages, on_delta):
         "--disable-slash-commands",
         "--print-timeout",
         f"{eff['timeout']}s",
-        "-p",
-        prompt,
     ]
+    if tmp_dir:
+        cmd.extend(["--add-dir", tmp_dir])
+    cmd.extend(["-p", prompt])
     started = time.monotonic()
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, bufsize=1)
     chunks = []
@@ -833,6 +862,9 @@ def stream_agy_deltas(eff, system_prompt, messages, on_delta):
     except subprocess.TimeoutExpired:
         proc.kill()
         return {"ok": False, "http_status": 504, "latency_ms": int((time.monotonic() - started) * 1000), "error": "agy CLI 超时"}
+    finally:
+        if tmp_dir:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
     latency_ms = int((time.monotonic() - started) * 1000)
     full_text = "".join(chunks).strip()
     if proc.returncode != 0 or (status_str and status_str.upper() != "SUCCESS") or not full_text:
