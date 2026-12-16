@@ -68,15 +68,28 @@
     }
   }
 
+  function isConfigured(args) {
+    const rawProvider = String(args.Provider || 'grok').trim().toLowerCase();
+    const name = ALIASES[rawProvider] || rawProvider;
+    const preset = PROVIDERS[name];
+    if (!preset) return null;
+    const model = args[`${preset.arg}Model`] || preset.model;
+    const key = String(args[`${preset.arg}Key`] || '').replace(/^Bearer\s+/i, '').trim();
+    if (!model) return null;
+    if (name === 'relay') {
+      return String(args.RelayURL || '').trim() ? { preset, model } : null;
+    }
+    return key ? { preset, model } : null;
+  }
+
   function run() {
     if (typeof $request === 'undefined' || typeof $done === 'undefined') return;
     try {
       const args = { ...parseArgument(typeof $argument !== 'undefined' ? $argument : ''), ...readSettings() };
       if (args.EnableAccount === '0') return $done({});
-      const rawProvider = String(args.Provider || 'grok').trim().toLowerCase();
-      const name = ALIASES[rawProvider] || rawProvider;
-      const preset = PROVIDERS[name] || PROVIDERS.grok;
-      const model = args[`${preset.arg}Model`] || preset.model || '未配置';
+      const resolved = isConfigured(args);
+      if (!resolved) return $done({});
+      const { preset, model } = resolved;
       const display = renderAccountName(args.AccountText || '{provider} · {model}', { provider: preset.label, model }) || preset.label;
       $done({
         response: {
@@ -91,7 +104,7 @@
   }
 
   if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { renderAccountName, accountId };
+    module.exports = { renderAccountName, accountId, isConfigured };
   } else {
     run();
   }

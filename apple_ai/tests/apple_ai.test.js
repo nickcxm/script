@@ -69,9 +69,12 @@ test('buildSiriBody & buildComposeBody emit valid SSE frames', () => {
   assert.match(compose, /\\"refinements\\":\[\\"a\\", \\"b\\", \\"c\\"\]/);
 });
 
-test('renderAccountName & web route work as expected', () => {
+test('renderAccountName, isConfigured & web route work as expected', () => {
   assert.equal(acc.renderAccountName('{provider} · {model}', { provider: 'Grok', model: 'grok-4.7' }), 'Grok · grok-4.7');
   assert.equal(acc.renderAccountName('{provider} · {balance}', { provider: 'Claude', balance: '' }), 'Claude');
+  assert.equal(acc.isConfigured({ Provider: 'grok', GrokKey: '' }), null);
+  assert.deepEqual(acc.isConfigured({ Provider: 'grok', GrokKey: 'xai-123', GrokModel: 'grok-4.7' })?.model, 'grok-4.7');
+  assert.equal(req.resolveConfig({ Provider: 'grok', GrokKey: '' }).ok, false);
 
   assert.deepEqual(web.route('https://oauth2-open.qianwen.com/gateway/oauth/banned'), { kind: 'entry' });
   assert.deepEqual(web.route('https://oauth2-open.qianwen.com/apple-ai/?t=abcd1234'), { kind: 'page', token: 'abcd1234' });

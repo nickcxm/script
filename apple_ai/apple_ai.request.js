@@ -653,13 +653,16 @@
       const messages = [...before, ...asked];
 
       const cfg = resolveConfig(args);
+      if (!cfg.ok) {
+        log.info(`未配置好，原样放行给千问：${cfg.error}`);
+        return finish({});
+      }
+
       const nowLine = `当前时间：${new Date().toLocaleString('zh-CN', { hour12: false })}`;
       let text = '';
       let refinements = BLANK_REFINEMENTS;
 
-      if (!cfg.ok) {
-        text = `还没配置好\n原因：${cfg.error}\n请在 Surge 模块参数或设置面板中补充配置。`;
-      } else if (feature === 'vision' && !cfg.vision) {
+      if (feature === 'vision' && !cfg.vision) {
         text = `当前模型不能识图\n服务商：${cfg.label} · ${cfg.model}`;
       } else {
         const input = cfg.vision ? messages : stripImages(messages);
