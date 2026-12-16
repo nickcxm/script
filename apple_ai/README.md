@@ -1,20 +1,25 @@
-# Apple AI 模型切换模块 (`apple_ai`)
+# Apple AI 模型切换模块（Mini 后端版）
 
-纯 Surge 原生实现（**零外部 JS 依赖**，无需构建打包），参考 `siri-llm` 协议原理，支持将 iOS Siri（千问入口）、写作工具「撰写」、视觉智能（相机识图）及设置页账号显示切换为你自己的大模型。
+纯原生实现（**零外部 JS / Python 第三方依赖**），所有请求经由 Mac mini 后端服务（`http://192.168.50.71:18747`）转发并记录每次调用详情。
 
-## 功能特性
+## 特性
 
-- **零外部依赖**：全部脚本基于 Surge 原生 `$httpClient`、`$persistentStore`、`$done`、`$argument` 编写。
-- **多服务商与协议适配**：内置 Grok、Claude、GPT、Gemini、DeepSeek 及自定义中转（OpenAI `/chat/completions` 与 Anthropic `/messages` 格式）。
-- **双方式热切换模型**：
-  1. 在 Surge 模块参数（`#!arguments`）中直接修改 `Provider` / `*Model` / `*Key`。
-  2. 在 iOS `设置 → 千问 → 反馈与申诉` 打开本地设置面板，在线拉取 `/models` 列表、测试连通性并保存至 `$persistentStore`（立即覆盖模块参数，无需编辑模块）。
-- **Surge Panel 状态检查**：内置 `AppleAI` 面板，点击刷新即可测试当前配置模型的连通性与耗时。
+- **零第三方依赖**：Surge 端纯原生 JS，mini 后端基于 Python 3.9+ 标准库与 SQLite。
+- **未配置 / 离线自动放行**：当 mini 不可达或尚未配置好 API Key 时，Surge 自动原样放行给千问，完全不影响原有功能。
+- **集中管理与调用审计**：在 `http://192.168.50.71:18747` 切换服务商（Grok / Claude / GPT / Gemini / DeepSeek / 中转）、在线拉取 `/models`、测试连通性，并查看每次调用的耗时、Token 消耗、输入消息与完整响应。
 
 ## 安装
 
-在 Surge 中启用 MITM 并信任证书后，安装模块：
+Surge 模块地址：
 
 ```text
 https://raw.githubusercontent.com/nickcxm/script/main/apple_ai/AppleAI.sgmodule
+```
+
+## 测试
+
+```sh
+node --check apple_ai/apple_ai.request.js apple_ai/apple_ai.account.js apple_ai/apple_ai.panel.js
+node --test apple_ai/tests/apple_ai.test.js
+python3 -m unittest discover -s apple_ai/ai-service/tests -v
 ```

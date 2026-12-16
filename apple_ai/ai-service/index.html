@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <title>Apple AI Mini 管理台</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div class="wrap">
+    <header class="card header">
+      <div>
+        <h1>Apple AI Mini 服务</h1>
+        <p class="sub" id="statusLine">加载状态中...</p>
+      </div>
+      <div class="actions">
+        <button type="button" class="sec" id="testBtn">测试连通性</button>
+        <button type="button" id="refreshBtn">刷新数据</button>
+      </div>
+    </header>
+
+    <section class="grid-stats">
+      <div class="card stat"><span class="k">本月调用</span><strong id="statCalls">-</strong></div>
+      <div class="card stat"><span class="k">成功率</span><strong id="statRate">-</strong></div>
+      <div class="card stat"><span class="k">本月 Tokens</span><strong id="statTokens">-</strong></div>
+      <div class="card stat"><span class="k">平均耗时</span><strong id="statLatency">-</strong></div>
+    </section>
+
+    <section class="card">
+      <h2>模型与服务商切换</h2>
+      <div class="form-grid">
+        <div>
+          <label>当前服务商 (Provider)</label>
+          <select id="provider"></select>
+        </div>
+        <div>
+          <label>当前模型</label>
+          <div class="row">
+            <input id="modelInput" placeholder="输入模型名">
+            <button type="button" class="sec" id="fetchModelsBtn">拉取列表</button>
+          </div>
+          <select id="modelSelect" class="hidden" style="margin-top:8px;"></select>
+        </div>
+      </div>
+
+      <div class="form-grid">
+        <div>
+          <label>API Key（留空保持原值）</label>
+          <input id="keyInput" type="password" placeholder="输入新的 API Key">
+        </div>
+        <div>
+          <label>账号显示模板</label>
+          <input id="accountText" placeholder="{provider} · {model}">
+        </div>
+      </div>
+
+      <div id="relayBox" class="form-grid hidden">
+        <div>
+          <label>中转地址 (RelayURL)</label>
+          <input id="relayUrl" placeholder="https://example.com/v1">
+        </div>
+        <div>
+          <label>中转接口格式</label>
+          <select id="relayFormat">
+            <option value="openai">openai (/chat/completions)</option>
+            <option value="anthropic">anthropic (/messages)</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="switches">
+        <label class="chk"><input type="checkbox" id="enableChat"> 接管 Siri 对话</label>
+        <label class="chk"><input type="checkbox" id="enableCompose"> 接管写作工具「撰写」</label>
+        <label class="chk"><input type="checkbox" id="enableVision"> 接管视觉智能</label>
+        <label class="chk"><input type="checkbox" id="enableAccount"> 接管设置页账号名</label>
+      </div>
+
+      <div class="row" style="margin-top:14px;">
+        <button type="button" id="saveBtn">保存配置</button>
+        <button type="button" class="sec" id="clearKeyBtn">清除当前服务商密钥</button>
+      </div>
+      <p class="msg" id="saveMsg"></p>
+    </section>
+
+    <section class="card">
+      <h2>模型分布（本月）</h2>
+      <div id="byModel" class="table-wrap"></div>
+    </section>
+
+    <section class="card">
+      <h2>最近调用详情（点击展开完整内容）</h2>
+      <div id="recentLogs" class="table-wrap"></div>
+    </section>
+
+    <section class="card hidden" id="detailCard">
+      <div class="row" style="justify-content:space-between;align-items:center;">
+        <h2 style="margin:0;">调用详情 #<span id="detailId"></span></h2>
+        <button type="button" class="sec" id="closeDetailBtn">关闭</button>
+      </div>
+      <pre id="detailBody" class="detail-pre"></pre>
+    </section>
+  </div>
+  <script src="/app.js"></script>
+</body>
+</html>
